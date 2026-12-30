@@ -30,8 +30,9 @@ Variables:
 - `TIZEN_PACKAGE_ID`, `TIZEN_APP_NAME`, `TIZEN_DISPLAY_NAME`: your own values. They keep the app installable next to the official one.
 - `JELLYFIN_WEB_BRANCH`: jellyfin-web branch to build, default `release-12.z`. Match it to your server version.
 - `PACKAGE_RUNNER`: runner label for the `package` job, default `self-hosted`.
+- `TIZEN_CLI_URL`, `TIZEN_CLI_SHA256` (optional): the Tizen Studio CLI installer for Ubuntu (`https://` only) and its SHA-256. Set both with `PACKAGE_RUNNER=ubuntu-latest` to package on a GitHub-hosted runner; the job fails if the hash differs.
 
-The `package` job expects the Tizen CLI on `PATH` and installs none. Use a single-tenant runner: the certificate passwords appear in the process list while `tizen security-profiles add` runs. Only the `release` job has `contents: write`.
+Without `TIZEN_CLI_URL` the `package` job expects `tizen` on `PATH`. With it, a Linux runner installs the CLI from that URL. The hash pins the installer file only: if the installer downloads further packages from Samsung's servers, those are not pinned, and they provide the `tizen` binary that receives the signing passwords. For a full pin, point `TIZEN_CLI_URL` at an installer that needs no network, and keep the URL free of tokens, because variables appear in run logs. Use a single-tenant runner: the certificate passwords appear in the process list while `tizen security-profiles add` runs. Only the `release` job has `contents: write`.
 
 Recommended owner setting, not configured by this repository: put the signing secrets in a GitHub environment with required reviewers and reference it from the `package` job, so no run can use them without approval.
 

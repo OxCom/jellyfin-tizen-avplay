@@ -84,8 +84,44 @@ jobs:
           name: www
           path: www/
 
-      # OWNER: the Tizen CLI is expected on PATH. On GitHub-hosted runners, add
-      # an install step here yourself; this workflow deliberately contains none.
+      # The owner chooses the installer (repository variables); the workflow
+      # pins it by SHA-256. Without TIZEN_CLI_URL, `tizen` must already be on PATH.
+      - name: Install Tizen CLI
+        if: runner.os == 'Linux' && vars.TIZEN_CLI_URL != ''
+        timeout-minutes: 15
+        env:
+          TIZEN_CLI_URL: ${{ vars.TIZEN_CLI_URL }}
+          TIZEN_CLI_SHA256: ${{ vars.TIZEN_CLI_SHA256 }}
+        run: |
+          set -euo pipefail
+          case "$TIZEN_CLI_URL" in
+            https://*) ;;
+            *) echo "::error::TIZEN_CLI_URL must start with https://"; exit 1 ;;
+          esac
+          if ! printf '%s' "$TIZEN_CLI_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "::error::TIZEN_CLI_SHA256 must be the installer's SHA-256 (64 hex characters)"
+            exit 1
+          fi
+          installer="$RUNNER_TEMP/tizen-cli-installer.bin"
+          trap 'rm -f "$installer"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --max-redirs 5 --retry 3 --max-time 600 \
+            --output "$installer" "$TIZEN_CLI_URL"
+          printf '%s  %s\n' "${TIZEN_CLI_SHA256,,}" "$installer" | sha256sum --check --strict -
+          chmod +x "$installer"
+          rm -rf "$RUNNER_TEMP/tizen-studio"
+          "$installer" --accept-license "$RUNNER_TEMP/tizen-studio" </dev/null
+          test -x "$RUNNER_TEMP/tizen-studio/tools/ide/bin/tizen"
+          echo "$RUNNER_TEMP/tizen-studio/tools/ide/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/tizen-studio/tools" >> "$GITHUB_PATH"
+
+      - name: Check Tizen CLI
+        run: |
+          if ! command -v tizen >/dev/null; then
+            echo "::error::tizen not on PATH: set TIZEN_CLI_URL and TIZEN_CLI_SHA256, or use a runner with the Tizen CLI"
+            exit 1
+          fi
+          tizen version
 
       - name: Resolve release version
         id: version
