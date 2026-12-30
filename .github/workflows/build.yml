@@ -185,6 +185,18 @@ jobs:
           path: dist-wgt/*.wgt
           if-no-files-found: error
 
+      # `tizen package` prints only "An error has occurred"; the cause is in its
+      # log. Actions masks secret values in this output.
+      - name: Show Tizen CLI log on failure
+        if: failure()
+        run: |
+          for f in "$HOME/tizen-studio-data/cli/logs/cli.log" "$RUNNER_TEMP/tizen-studio-data/cli/logs/cli.log"; do
+            if [ -f "$f" ]; then
+              echo "== $f"
+              tail -n 80 "$f"
+            fi
+          done
+
       - name: Remove signing material
         if: always()
         run: |
