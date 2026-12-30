@@ -73,7 +73,7 @@ If any changes are made to `jellyfin-web/dist/`, the `jellyfin-tizen/www/` direc
 > Make sure you select the appropriate Certificate Profile in Tizen Certificate Manager. This determines which devices you can install the widget on.
 
 ```sh
-tizen build-web -e ".*" -e gulpfile.babel.js -e README.md -e "node_modules/*" -e "package*.json" -e "yarn.lock"
+tizen build-web -e ".*" -e gulpfile.babel.js -e README.md -e "node_modules/*" -e "package*.json" -e "yarn.lock" -e "docs/*" -e "tests/*" -e "scripts/*" -e "src/manifest.json" -e "CLAUDE.md" -e "graphify-out" -e "graphify-out/*" -e ".superpowers/*" -e ".research/*"
 tizen package -t wgt -o . -- .buildResult
 ```
 
@@ -122,3 +122,43 @@ tizen package -t wgt -o . -- .buildResult
    tizen install -n Jellyfin.wgt -t UE65NU7400
    ```
    > Specify target with `-t` option. Use `sdb devices` to list them.
+
+## Fork: AVPlay build
+
+This fork adds a Samsung AVPlay video player plugin (`src/`) that jellyfin-web loads through `NativeShell.getPlugins()`. It targets Tizen 2.3.0 and later (tested only on 2.3). A "Client Settings" entry appears in the jellyfin-web user settings; playback stays on HTML5 until you change the engine there. The upstream sections above still apply; the scripts below wrap them for a Windows machine with Tizen Studio.
+
+### Install a release
+
+Download the signed `.wgt` from the repository's Releases page and install it with `scripts\install.ps1 -Wgt C:\Downloads\Jellyfin.wgt` (needs `.env` with `TV_ADDRESS`, and `TIZEN_STUDIO` if Tizen Studio is not in `C:\tizen-studio`) or with Tizen Studio (`tizen install -n <file>.wgt -t <target>`). The app installs next to the official Jellyfin app only when `TIZEN_PACKAGE_ID` differs from the official id. It targets Tizen 2.3.0 and later (tested only on 2.3). The TV must accept the certificate the `.wgt` was signed with (see Deploy to TV above).
+
+More: [docs/TESTING.md](docs/TESTING.md), [docs/RELEASE.md](docs/RELEASE.md), [docs/UPDATING.md](docs/UPDATING.md).
+
+### Configuration
+
+Copy `.env.example` to `.env` and fill in the values. `.env` is not committed. The package id, app name, display name and certificate profile are yours to choose; the repository never contains them. Format: `KEY=value`, optional `export ` prefix, optional surrounding quotes, `#` comment lines. A variable already set in the environment wins over `.env`.
+
+`JELLYFIN_WEB_SRC` is the jellyfin-web clone (relative paths resolve against this repo). `JELLYFIN_WEB_DIR` keeps the upstream meaning (the built `dist/`) and is set by the scripts.
+
+### Scripts
+
+Run the `.ps1` files with `powershell -ExecutionPolicy Bypass -File scripts\<name>.ps1` if your execution policy blocks scripts.
+
+| Script | Purpose |
+|---|---|
+| `scripts/build-www.sh` / `.ps1` | Clone or update jellyfin-web at `JELLYFIN_WEB_BRANCH`, build it, and prepare `www/` |
+| `scripts/package-wgt.ps1` | `tizen build-web`, stamp the app id into `config.xml`, sign, write the `.wgt` to `dist-wgt/` and print its path |
+| `scripts/install.ps1` | `sdb connect` to `TV_ADDRESS`, then `tizen install` |
+| `scripts/uninstall.ps1` | Remove the app from the TV |
+| `scripts/debug.ps1 [-Port 7011]` | Start the app in debug mode and forward its inspector port to `localhost` |
+| `scripts/logs.ps1` | `sdb dlog` filtered to `[AVPlay*]`, `[Settings]` and `ConsoleMessage` |
+
+Typical run: `build-www.ps1`, `package-wgt.ps1`, `install.ps1`. Run `npm test` and `npm run lint:es5` before packaging.
+
+### CI
+
+`.github/workflows/build.yml` runs tests, builds `www/`, and packages a signed `.wgt` on a runner where the Tizen CLI is already on `PATH` (`vars.PACKAGE_RUNNER`, default `self-hosted`). The workflow installs no Tizen tooling; add that step yourself for GitHub-hosted runners. The package job uses bash: use a Linux or macOS runner (Windows with Git Bash and `tizen` resolvable from bash is Unverified). On a pushed `v*` tag, or a manual run with a version, a separate `release` job attaches the `.wgt` to a GitHub Release (see [docs/RELEASE.md](docs/RELEASE.md)).
+
+- Secrets: `TIZEN_AUTHOR_P12` (base64) and `TIZEN_AUTHOR_PASSWORD`. For Samsung TVs also set `TIZEN_DISTRIBUTOR_P12` and `TIZEN_DISTRIBUTOR_PASSWORD`.
+- Variables: `TIZEN_PACKAGE_ID`, `TIZEN_APP_NAME`, `TIZEN_DISPLAY_NAME`.
+- The package job runs on `main`/`master` pushes, tags and manual dispatch, never on pull requests.
+- `tizen security-profiles add` takes the certificate passwords as command-line arguments, so they are visible in the process list while it runs. Run the package job only on a single-tenant, ephemeral runner.

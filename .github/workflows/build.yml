@@ -1,0 +1,214 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version MAJOR.MINOR.PATCH (publishes release v<version>); empty builds only'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run lint:es5
+
+  www:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Clone jellyfin-web
+        env:
+          WEB_BRANCH: ${{ vars.JELLYFIN_WEB_BRANCH || 'release-12.z' }}
+        run: git clone --depth 1 -b "$WEB_BRANCH" https://github.com/jellyfin/jellyfin-web.git "$RUNNER_TEMP/jellyfin-web"
+      - name: Build jellyfin-web
+        working-directory: ${{ runner.temp }}/jellyfin-web
+        env:
+          USE_SYSTEM_FONTS: '1'
+        run: |
+          npm ci --no-audit
+          npm run build:production
+      - name: Prepare www
+        env:
+          JELLYFIN_WEB_DIR: ${{ runner.temp }}/jellyfin-web/dist
+        run: npm ci --no-audit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: www
+          path: www/
+          if-no-files-found: error
+
+  package:
+    needs: www
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    # Signing secrets and a self-hosted runner must never see untrusted PR code.
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ vars.PACKAGE_RUNNER || 'self-hosted' }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TIZEN_PACKAGE_ID: ${{ vars.TIZEN_PACKAGE_ID }}
+      TIZEN_APP_NAME: ${{ vars.TIZEN_APP_NAME }}
+      TIZEN_DISPLAY_NAME: ${{ vars.TIZEN_DISPLAY_NAME }}
+      TIZEN_CERT_PROFILE: ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: www
+          path: www/
+
+      # OWNER: the Tizen CLI is expected on PATH. On GitHub-hosted runners, add
+      # an install step here yourself; this workflow deliberately contains none.
+
+      - name: Resolve release version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          version=""
+          if [ "$REF_TYPE" = tag ]; then
+            version="${REF_NAME#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            version="$INPUT_VERSION"
+          fi
+          if [ -n "$version" ] && ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "version must be MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create signing profile
+        env:
+          TIZEN_AUTHOR_P12: ${{ secrets.TIZEN_AUTHOR_P12 }}
+          TIZEN_AUTHOR_PASSWORD: ${{ secrets.TIZEN_AUTHOR_PASSWORD }}
+          TIZEN_DISTRIBUTOR_P12: ${{ secrets.TIZEN_DISTRIBUTOR_P12 }}
+          TIZEN_DISTRIBUTOR_PASSWORD: ${{ secrets.TIZEN_DISTRIBUTOR_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          certs="$RUNNER_TEMP/tizen-certs"
+          rm -rf "$certs"
+          mkdir -p "$certs"
+          printf '%s' "$TIZEN_AUTHOR_P12" | base64 -d > "$certs/author.p12"
+          # A profile left by an earlier run on a persistent runner makes `add` fail.
+          tizen security-profiles remove -n "$TIZEN_CERT_PROFILE" || true
+          if [ -n "$TIZEN_DISTRIBUTOR_P12" ]; then
+            printf '%s' "$TIZEN_DISTRIBUTOR_P12" | base64 -d > "$certs/distributor.p12"
+            tizen security-profiles add -n "$TIZEN_CERT_PROFILE" \
+              -a "$certs/author.p12" -p "$TIZEN_AUTHOR_PASSWORD" \
+              -d "$certs/distributor.p12" -dp "$TIZEN_DISTRIBUTOR_PASSWORD"
+          else
+            tizen security-profiles add -n "$TIZEN_CERT_PROFILE" \
+              -a "$certs/author.p12" -p "$TIZEN_AUTHOR_PASSWORD"
+          fi
+
+      - name: Build and package
+        env:
+          TIZEN_APP_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -eu
+          mkdir -p dist-wgt
+          rm -f dist-wgt/*.wgt
+          tizen build-web -e ".*" -e gulpfile.babel.js -e README.md -e "node_modules/*" -e "package*.json" -e "yarn.lock" -e "docs/*" -e "tests/*" -e "scripts/*" -e "src/manifest.json" -e "CLAUDE.md" -e "graphify-out" -e "graphify-out/*" -e ".superpowers/*" -e ".research/*" -e "dist-wgt/*"
+          node scripts/set-app-id.mjs .buildResult/config.xml
+          tizen package -t wgt -s "$TIZEN_CERT_PROFILE" -o dist-wgt -- .buildResult
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wgt
+          path: dist-wgt/*.wgt
+          if-no-files-found: error
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/tizen-certs"
+          tizen security-profiles remove -n "$TIZEN_CERT_PROFILE" || true
+
+  release:
+    needs: package
+    # Manual releases only from the default branch; tags are the normal path.
+    if: >-
+      needs.package.outputs.version != '' &&
+      (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    # The write token stays off the signing runner: only this job can publish.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wgt
+          path: dist-wgt/
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -eu
+          tag="v$VERSION"
+          wgt=$(ls dist-wgt/*.wgt)
+
+          # Only an HTTP 404 means "absent"; any other failure aborts the job.
+          exists() {
+            if out=$(gh api "$1" 2>&1); then
+              return 0
+            fi
+            case "$out" in
+              *"HTTP 404"*) return 1 ;;
+              *) echo "gh api failed for $1: $out" >&2; exit 1 ;;
+            esac
+          }
+
+          if [ "$REF_TYPE" = tag ]; then
+            if exists "repos/$GH_REPO/releases/tags/$tag"; then
+              # A force-moved tag must not replace the asset built from another commit.
+              tag_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+              if [ "$tag_sha" != "$TARGET_SHA" ]; then
+                echo "tag $tag no longer points at the built commit; refusing to replace the release asset" >&2
+                exit 1
+              fi
+              gh release upload "$tag" "$wgt" --clobber
+            else
+              gh release create "$tag" "$wgt" --title "$tag" --generate-notes
+            fi
+          else
+            if exists "repos/$GH_REPO/releases/tags/$tag" || exists "repos/$GH_REPO/git/ref/tags/$tag"; then
+              echo "release or tag $tag already exists; choose a new version" >&2
+              exit 1
+            fi
+            gh release create "$tag" "$wgt" --target "$TARGET_SHA" --title "$tag" --generate-notes
+          fi

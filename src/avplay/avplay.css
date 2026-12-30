@@ -1,0 +1,10 @@
+/* AVPlay draws on a plane behind the web view, so every opaque page layer must let it through. */
+html.avplay-active,
+.avplay-active body,
+.avplay-active .backgroundContainer,
+.avplay-active .backdropContainer,
+.avplay-active .mainAnimatedPages,
+.avplay-active .page,
+.avplay-active .skinBody {
+    background: transparent !important;
+}

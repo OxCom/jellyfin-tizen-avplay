@@ -2,3 +2,7 @@
 www
 .*
 node_modules
+!.env.example
+!.github/
+dist-wgt
+.serena

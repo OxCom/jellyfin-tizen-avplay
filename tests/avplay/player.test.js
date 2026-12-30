@@ -1,0 +1,1970 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { loadScripts } from '../helpers/sandbox.js';
+import { createAvplayMock, createPluginDeps, createDocumentStub, createLocalStorage } from '../helpers/mocks.js';
+
+const SCRIPTS = [
+    'src/core/log.js',
+    'src/core/time.js',
+    'src/core/profile.js',
+    'src/core/settings.js',
+    'src/core/engine.js',
+    'src/avplay/session.js',
+    'src/avplay/display.js',
+    'src/avplay/tracks.js',
+    'src/avplay/subtitles.js',
+    'src/avplay/player.js'
+];
+
+// Records requests; a test answers each one with respond(), fail() or nothing at all.
+function createXhrFactory() {
+    const requests = [];
+    function FakeXhr() {
+        this.aborted = false;
+        this.sent = false;
+        requests.push(this);
+    }
+    FakeXhr.prototype.open = function (method, url) { this.method = method; this.url = url; };
+    FakeXhr.prototype.send = function () { this.sent = true; };
+    FakeXhr.prototype.abort = function () { this.aborted = true; };
+    FakeXhr.prototype.respond = function (status, body) {
+        this.readyState = 4;
+        this.status = status;
+        this.responseText = body;
+        if (this.onload) this.onload();
+    };
+    FakeXhr.prototype.fail = function () {
+        this.readyState = 4;
+        this.status = 0;
+        if (this.onerror) this.onerror();
+    };
+    return { FakeXhr, requests };
+}
+
+const URL_SECRET = 'http://10.0.0.5:8096/Videos/abc123/stream.mkv?Static=true&api_key=SECRET&PlaySessionId=PSID';
+
+function documentWithRoot() {
+    const doc = createDocumentStub();
+    let classes = [];
+    doc.documentElement = {
+        classList: {
+            add(c) { if (classes.indexOf(c) < 0) classes.push(c); },
+            remove(c) { classes = classes.filter((x) => x !== c); },
+            contains(c) { return classes.indexOf(c) >= 0; }
+        }
+    };
+    doc.createTextNode = function (text) { return { nodeType: 3, textContent: String(text) }; };
+    // The shared stub has no firstChild, which the overlay needs to replace its text.
+    const makeElement = doc.createElement;
+    doc.createElement = function (tag) {
+        const el = makeElement(tag);
+        Object.defineProperty(el, 'firstChild', { get() { return el.children[0] || null; } });
+        return el;
+    };
+    doc.hidden = false;
+    doc.listeners = [];
+    doc.addEventListener = function (type, fn) { doc.listeners.push({ type: type, fn: fn }); };
+    doc.removeEventListener = function (type, fn) {
+        doc.listeners = doc.listeners.filter((l) => !(l.type === type && l.fn === fn));
+    };
+    return doc;
+}
+
+// Mock timers must be installed before the scripts load: the sandbox captures setTimeout once.
+async function setup(t, opts) {
+    const o = opts || {};
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const m = createAvplayMock(Object.assign({ strict: true }, o.mock || {}));
+    const storage = createLocalStorage();
+    storage.setItem('jellyfin-tizen-playback', JSON.stringify({
+        schema: 1, engine: 'avplay', preset: 'automatic', fallback: o.fallback !== false, debug: !!o.debug
+    }));
+    const xhr = createXhrFactory();
+    const globals = {
+        document: documentWithRoot(),
+        localStorage: storage,
+        XMLHttpRequest: xhr.FakeXhr,
+        navigator: { userAgent: o.userAgent || 'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.3) AppleWebKit/538.1' }
+    };
+    if (!o.noAvplay) {
+        globals.webapis = { avplay: m.api };
+    }
+    const ctx = loadScripts(SCRIPTS, globals);
+    const deps = createPluginDeps();
+    deps.osdShown = 0;
+    deps.loadingHidden = 0;
+    deps.appRouter.showVideoOsd = function () { deps.osdShown++; return Promise.resolve(); };
+    deps.loading.hide = function () { deps.loadingHidden++; };
+    deps.appHost = {
+        getDeviceProfile() {
+            return Promise.resolve(JSON.parse(fs.readFileSync('tests/fixtures/profile-12.4.json', 'utf8')));
+        }
+    };
+    deps.subtitleUrls = [];
+    deps.playbackManager.getSubtitleUrl = function (stream, serverId) {
+        deps.subtitleUrls.push({ stream: stream, serverId: serverId });
+        return 'http://10.0.0.5:8096' + stream.DeliveryUrl;
+    };
+    deps.ServerConnections.currentApiClient = function () {
+        return { getCurrentUserId() { return 'user1'; } };
+    };
+    const Player = await ctx.TizenAvplayPlayer();
+    const player = new Player(deps);
+    return { m, ctx, deps, player, xhr: xhr.requests };
+}
+
+function flush() {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function settle() {
+    for (let i = 0; i < 5; i++) {
+        await flush();
+    }
+}
+
+function outcome(p) {
+    return p.then(() => ({ ok: true }), (e) => ({ ok: false, name: e && e.name }));
+}
+
+function names(m) {
+    return m.calls.map((c) => c[0]);
+}
+
+function count(m, name) {
+    return names(m).filter((n) => n === name).length;
+}
+
+function fired(s, type) {
+    return s.deps.events.log.filter((e) => e.target === s.player && e.type === type);
+}
+
+function seekTargets(m) {
+    return m.calls.filter((c) => c[0] === 'seekTo').map((c) => c[1][0]);
+}
+
+// Drives the mock through prepare, the optional start seek and the first frame.
+async function startPlayback(s, options) {
+    const p = outcome(s.player.play(Object.assign({ url: URL_SECRET, playMethod: 'DirectPlay' }, options || {})));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    if (seekTargets(s.m).length) {
+        s.m.resolveSeek();
+        await settle();
+    }
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime());
+    const result = await p;
+    assert.deepEqual(result, { ok: true });
+}
+
+test('play resolves after first playtime', async (t) => {
+    const ss = await setup(t);
+    const p = outcome(ss.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', fullscreen: true }));
+    let resolved = false;
+    p.then(() => { resolved = true; });
+    await settle();
+    assert.deepEqual(names(ss.m), ['open', 'setListener', 'setDisplayRect', 'prepareAsync']);
+    assert.deepEqual(ss.m.calls[2][1], [0, 0, 1920, 1080]);
+    ss.m.resolvePrepare();
+    await settle();
+    assert.deepEqual(names(ss.m).slice(-1), ['play']);
+    assert.equal(resolved, false);
+    assert.equal(fired(ss, 'playing').length, 0);
+
+    ss.m.fire('oncurrentplaytime', 40);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(fired(ss, 'playing').length, 1);
+    assert.equal(ss.deps.loadingHidden, 1);
+    assert.equal(ss.deps.osdShown, 1);
+    assert.equal(ss.ctx.document.documentElement.classList.contains('avplay-active'), true);
+
+    ss.m.fire('oncurrentplaytime', 300);
+    assert.equal(fired(ss, 'playing').length, 1);
+    assert.deepEqual(ss.m.illegal, []);
+});
+
+test('prepare failure rejects play and fires no stopped', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    const result = await p;
+    // jellyfin-web's getMediaError maps only NotSupportedError to MEDIA_NOT_SUPPORTED.
+    assert.deepEqual(result, { ok: false, name: 'NotSupportedError' });
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(count(s.m, 'play'), 0);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+    await s.player.stop();
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('startup timeout rejects with TimeoutError', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    t.mock.timers.tick(20000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('first frame timeout rejects with TimeoutError', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    assert.equal(count(s.m, 'play'), 1);
+    t.mock.timers.tick(20000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('pause/unpause fire events once', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.player.pause();
+    s.player.pause();
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(fired(s, 'pause').length, 1);
+    assert.equal(s.player.paused(), true);
+
+    s.player.unpause();
+    s.player.unpause();
+    await settle();
+    assert.equal(count(s.m, 'play'), 2);
+    assert.equal(fired(s, 'unpause').length, 1);
+    assert.equal(s.player.paused(), false);
+    assert.equal(fired(s, 'playing').length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('seek forward and backward call seekTo with absolute ms', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.player.currentTime(60000);
+    await settle();
+    s.m.resolveSeek();
+    await settle();
+    s.player.currentTime(10000);
+    await settle();
+    s.m.resolveSeek();
+    await settle();
+    assert.deepEqual(seekTargets(s.m), [60000, 10000]);
+    assert.equal(count(s.m, 'jumpForward') + count(s.m, 'jumpBackward'), 0);
+    assert.equal(s.player.currentTime(), 10000);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('seek while paused keeps PAUSED', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.player.pause();
+    await settle();
+    s.player.currentTime(30000);
+    await settle();
+    s.m.resolveSeek();
+    await settle();
+    assert.equal(s.m.api.getState(), 'PAUSED');
+    assert.equal(s.player.paused(), true);
+    assert.deepEqual(names(s.m).slice(-2), ['pause', 'seekTo']);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+// playbackmanager.js:2770-2784 treats any play() rejection as a failure and retries with a
+// transcode, so an interrupted startup resolves like HTML5 does.
+test('stop during prepare ignores late success', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    const prepareCall = s.m.calls.filter((c) => c[0] === 'prepareAsync')[0];
+    const stopResult = await outcome(s.player.stop());
+    assert.deepEqual(stopResult, { ok: true });
+    prepareCall[1][0]();
+    await settle();
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(count(s.m, 'play'), 0);
+    assert.equal(count(s.m, 'open'), 1);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'error').length, 0);
+    assert.equal(fired(s, 'playing').length, 0);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(fired(s, 'stopped')[0].args)), [{ src: null }]);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('stop during buffering closes once', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.fire('onbufferingstart');
+    assert.equal(fired(s, 'waiting').length, 1);
+    const a = s.player.stop();
+    const b = s.player.stop(true);
+    await Promise.all([a, b]);
+    await settle();
+    s.m.fire('onbufferingcomplete');
+    assert.equal(fired(s, 'canplay').length, 0);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('buffering complete fires canplay', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.fire('onbufferingstart');
+    s.m.fire('onbufferingcomplete');
+    assert.equal(fired(s, 'waiting').length, 1);
+    assert.equal(fired(s, 'canplay').length, 1);
+});
+
+test('two consecutive sessions leave one open', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s, { url: 'http://host/Videos/a/stream' });
+    await startPlayback(s, { url: 'http://host/Videos/b/stream' });
+    assert.equal(count(s.m, 'open'), 2);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(s.m.api.getState(), 'PLAYING');
+    assert.equal(fired(s, 'playing').length, 2);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('hls resume seeks once and reports absolute time', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s, {
+        url: 'http://host/videos/1/master.m3u8',
+        playMethod: 'Transcode',
+        playerStartPositionTicks: 450000000,
+        transcodingOffsetTicks: 0
+    });
+    assert.deepEqual(seekTargets(s.m), [45000]);
+    const order = names(s.m);
+    assert.ok(order.indexOf('seekTo') > order.indexOf('prepareAsync'));
+    assert.ok(order.indexOf('seekTo') < order.indexOf('play'));
+    assert.equal(s.player.seekable(), true);
+    assert.equal(s.player.currentTime(), 45000);
+    s.m.setCurrentTime(47250);
+    assert.equal(s.player.currentTime(), 47250);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+// playbackManager adds transcodingOffsetTicks to currentTime() itself (playbackmanager.js:2277-2281
+// on release-12.z), so the player reports stream time and the offset lands in the position once.
+test('non-hls transcode offset is added once', async (t) => {
+    const s = await setup(t);
+    const options = {
+        url: 'http://host/videos/1/stream.mkv',
+        playMethod: 'Transcode',
+        playerStartPositionTicks: 300000000,
+        transcodingOffsetTicks: 300000000
+    };
+    await startPlayback(s, options);
+    assert.deepEqual(seekTargets(s.m), []);
+    s.m.setCurrentTime(5000);
+    assert.equal(s.player.currentTime(), 5000);
+    const reportedTicks = Math.floor(10000 * s.player.currentTime()) + options.transcodingOffsetTicks;
+    assert.equal(reportedTicks / 10000, 35000);
+    // A progressive transcode cannot seek in the stream; playbackmanager canPlayerSeek then
+    // restarts it server-side instead of calling the setter.
+    assert.equal(s.player.seekable(), false);
+
+    // The setter still removes the offset if playbackManager calls it.
+    s.player.currentTime(40000);
+    await settle();
+    assert.deepEqual(seekTargets(s.m), [10000]);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('missing webapis.avplay makes canPlayItem false', async (t) => {
+    const without = await setup(t, { noAvplay: true });
+    assert.equal(without.player.canPlayItem({ Id: 'item1' }), false);
+});
+
+test('canPlayItem follows the selected engine', async (t) => {
+    const s = await setup(t);
+    assert.equal(s.player.canPlayItem({ Id: 'item1' }), true);
+    s.ctx.JellyfinTizen.settings.set({ engine: 'html5' });
+    assert.equal(s.player.canPlayItem({ Id: 'item1' }), false);
+});
+
+test('canPlayMediaType works unbound', async (t) => {
+    const s = await setup(t);
+    const fn = s.player.canPlayMediaType;
+    assert.equal(fn('Video'), true);
+    assert.equal(fn('Audio'), false);
+    assert.equal(fn(undefined), false);
+});
+
+test('identity matches the jellyfin-web contract', async (t) => {
+    const s = await setup(t);
+    assert.equal(s.player.name, 'Samsung AVPlay');
+    assert.equal(s.player.type, 'mediaplayer');
+    assert.equal(s.player.id, 'tizenavplay');
+    assert.equal(s.player.priority, 0);
+    assert.equal(s.player.isLocalPlayer, true);
+    assert.equal(s.player.seekable(), true);
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+    ['PictureInPicture', 'AirPlay', 'PlaybackRate', 'SetBrightness', 'SetAspectRatio', 'SecondarySubtitles']
+        .forEach((f) => assert.equal(s.player.supports(f), false));
+    assert.equal(s.player.setSubtitleStreamIndex(2), undefined);
+    assert.equal(s.player.currentTime(), 0);
+    assert.equal(s.player.duration(), null);
+    assert.equal(s.player.paused(), false);
+});
+
+test('engine registers avplay at load', async (t) => {
+    const s = await setup(t);
+    assert.equal(s.ctx.JellyfinTizen.engine.selected(), 'avplay');
+});
+
+test('getDeviceProfile applies the resolved preset to the appHost profile', async (t) => {
+    const s = await setup(t);
+    const base = JSON.parse(fs.readFileSync('tests/fixtures/profile-12.4.json', 'utf8'));
+    const expected = s.ctx.JellyfinTizen.profile.apply(base, 'legacy');
+    const actual = await s.player.getDeviceProfile({ Id: 'item1' }, {});
+    assert.deepEqual(JSON.parse(JSON.stringify(actual)), JSON.parse(JSON.stringify(expected)));
+});
+
+test('volume and mute are stored', async (t) => {
+    const s = await setup(t);
+    assert.equal(s.player.getVolume(), 100);
+    s.player.setVolume(40);
+    assert.equal(s.player.getVolume(), 40);
+    s.player.setVolume(250);
+    assert.equal(s.player.getVolume(), 100);
+    s.player.setMute(true);
+    assert.equal(s.player.isMuted(), true);
+});
+
+test('duration comes from getDuration in ms', async (t) => {
+    const s = await setup(t);
+    s.m.setDuration(5400000);
+    await startPlayback(s);
+    assert.equal(s.player.duration(), 5400000);
+});
+
+test('unsupported native method is skipped', async (t) => {
+    const s = await setup(t, { debug: true, mock: { omit: ['getDuration', 'getCurrentTime'] } });
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 1234);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(s.player.duration(), null);
+    assert.equal(s.player.currentTime(), 1234);
+    const caps = s.ctx.jellyfinAVPlayDebug.capabilities();
+    assert.equal(caps.getDuration, false);
+    assert.equal(caps.getCurrentTime, false);
+    assert.equal(caps.seekTo, true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('timeupdate is throttled to 4 Hz', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    const base = fired(s, 'timeupdate').length;
+    for (let i = 0; i < 10; i++) {
+        s.m.fire('oncurrentplaytime', 1000 + i * 20);
+    }
+    assert.equal(fired(s, 'timeupdate').length, base);
+    t.mock.timers.tick(250);
+    s.m.fire('oncurrentplaytime', 1300);
+    s.m.fire('oncurrentplaytime', 1320);
+    assert.equal(fired(s, 'timeupdate').length, base + 1);
+    t.mock.timers.tick(250);
+    s.m.fire('oncurrentplaytime', 1600);
+    assert.equal(fired(s, 'timeupdate').length, base + 2);
+});
+
+test('network error maps to NETWORK_ERROR', async (t) => {
+    const s = await setup(t);
+    const codes = [
+        'PLAYER_ERROR_CONNECTION_FAILED',
+        'PLAYER_ERROR_INVALID_URI',
+        'PLAYER_ERROR_NOT_SUPPORTED_FORMAT',
+        'PLAYER_ERROR_NOT_SUPPORTED_FILE',
+        'PLAYER_ERROR_UNKNOWN_CODE'
+    ];
+    for (const code of codes) {
+        await startPlayback(s, { url: 'http://host/Videos/' + code + '/stream' });
+        s.m.fire('onerror', code);
+        s.m.fire('onerror', code);
+    }
+    const types = JSON.parse(JSON.stringify(fired(s, 'error').map((e) => e.args)));
+    assert.deepEqual(types, [
+        [{ type: 'NETWORK_ERROR' }],
+        [{ type: 'NETWORK_ERROR' }],
+        [{ type: 'MEDIA_NOT_SUPPORTED' }],
+        [{ type: 'MEDIA_NOT_SUPPORTED' }],
+        [{ type: 'MEDIA_DECODE_ERROR' }]
+    ]);
+});
+
+test('currentSrc is redacted', async (t) => {
+    const s = await setup(t);
+    assert.equal(s.player.currentSrc(), null);
+    await startPlayback(s);
+    const src = s.player.currentSrc();
+    assert.equal(src, s.ctx.JellyfinTizen.log.redactUrl(URL_SECRET));
+    assert.ok(src.indexOf('SECRET') < 0);
+    assert.ok(src.indexOf('PSID') < 0);
+    assert.ok(src.indexOf('10.0.0.5') < 0);
+    await s.player.stop();
+    assert.equal(s.player.currentSrc(), null);
+});
+
+test('destroy after stop is a no-op', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    await s.player.stop();
+    await settle();
+    s.player.destroy();
+    s.player.destroy();
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('stream completion fires stopped once', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.fire('onstreamcompleted');
+    await settle();
+    await s.player.stop();
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(count(s.m, 'close'), 1);
+});
+
+test('stale callbacks from an older play are ignored', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s, { url: 'http://host/Videos/a/stream' });
+    const listenerA = s.m.calls.filter((c) => c[0] === 'setListener')[0][1][0];
+    await startPlayback(s, { url: 'http://host/Videos/b/stream' });
+    const before = s.deps.events.log.length;
+    listenerA.onerror('PLAYER_ERROR_CONNECTION_FAILED');
+    listenerA.onstreamcompleted();
+    await settle();
+    assert.equal(s.deps.events.log.length, before);
+    assert.equal(s.m.api.getState(), 'PLAYING');
+});
+
+test('debug object exists only while debug is on', async (t) => {
+    const off = await setup(t);
+    assert.equal(off.ctx.jellyfinAVPlayDebug, undefined);
+});
+
+test('debug object reports redacted state', async (t) => {
+    const s = await setup(t, { debug: true });
+    s.m.setDuration(60000);
+    s.m.setTrackInfo([{ index: 0, type: 'VIDEO', extra_info: '{"url":"http://h/x?api_key=SECRET"}' }]);
+    await startPlayback(s);
+    const dbg = s.ctx.jellyfinAVPlayDebug;
+    const info = JSON.parse(JSON.stringify(dbg.info()));
+    assert.equal(info.state, 'PLAYING');
+    assert.equal(typeof info.generation, 'number');
+    assert.equal(info.position, 0);
+    assert.equal(info.duration, 60000);
+    assert.equal(info.src, s.ctx.JellyfinTizen.log.redactUrl(URL_SECRET));
+    assert.equal(info.preset, 'legacy');
+    assert.ok(Array.isArray(dbg.events()));
+    assert.ok(JSON.stringify(dbg.tracks()).indexOf('SECRET') < 0);
+    dbg.setEngine('html5');
+    assert.equal(s.ctx.JellyfinTizen.settings.get().engine, 'html5');
+});
+
+test('display activation failure fails play', async (t) => {
+    const s = await setup(t);
+    s.ctx.document.documentElement.classList.add = function () { throw new Error('boom'); };
+    const result = await outcome(s.player.play({ url: URL_SECRET }));
+    assert.equal(result.ok, false);
+    await settle();
+    assert.equal(count(s.m, 'prepareAsync'), 0);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('stop during startup then a new play works and the old settlement triggers nothing', async (t) => {
+    const s = await setup(t);
+    const a = outcome(s.player.play({ url: 'http://host/Videos/a/stream' }));
+    await settle();
+    const prepareA = s.m.calls.filter((c) => c[0] === 'prepareAsync')[0];
+    await s.player.stop();
+    const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream' }));
+    await settle();
+    prepareA[1][0]();
+    prepareA[1][1]({ name: 'PLAYER_ERROR_CONNECTION_FAILED' });
+    await settle();
+    assert.deepEqual(await a, { ok: true });
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await b, { ok: true });
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(count(s.m, 'open'), 2);
+    assert.equal(count(s.m, 'play'), 1);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(fired(s, 'playing').length, 1);
+    assert.equal(fired(s, 'error').length, 0);
+    assert.equal(s.m.api.getState(), 'PLAYING');
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('second play during startup resolves the old one without close or stopped', async (t) => {
+    const s = await setup(t);
+    const a = outcome(s.player.play({ url: 'http://host/Videos/a/stream' }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    assert.equal(count(s.m, 'play'), 1);
+    const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream' }));
+    assert.deepEqual(await a, { ok: true });
+    await settle();
+    // The old first-frame timer must be cleared, or it would fail the new startup.
+    t.mock.timers.tick(19999);
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await b, { ok: true });
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(fired(s, 'error').length, 0);
+    // One teardown of the native player, done by open for the new item; no player close.
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(names(s.m).slice(-7, -3), ['stop', 'close', 'open', 'setListener']);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('first frame timer of a superseded play does not fail the next one', async (t) => {
+    const s = await setup(t);
+    outcome(s.player.play({ url: 'http://host/Videos/a/stream' }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    t.mock.timers.tick(15000);
+    const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream' }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    t.mock.timers.tick(6000);
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await b, { ok: true });
+});
+
+test('stopped listener reads the last position after Back', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.setCurrentTime(123000);
+    let seen = null;
+    s.deps.events.on(s.player, 'stopped', () => { seen = s.player.currentTime(); });
+    await s.player.stop();
+    assert.equal(seen, 123000);
+    assert.equal(s.player.currentTime(), 123000);
+    await startPlayback(s, { url: 'http://host/Videos/next/stream' });
+    s.m.setCurrentTime(0);
+    assert.equal(s.player.currentTime(), 0);
+});
+
+test('stopped listener reads the last position at stream end', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.setCurrentTime(5400000);
+    let seen = null;
+    s.deps.events.on(s.player, 'stopped', () => { seen = s.player.currentTime(); });
+    s.m.fire('onstreamcompleted');
+    assert.equal(seen, 5400000);
+});
+
+test('stopped listener reads the last playtime when getCurrentTime is missing', async (t) => {
+    const s = await setup(t, { mock: { omit: ['getCurrentTime'] } });
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    await p;
+    s.m.fire('oncurrentplaytime', 77000);
+    let seen = null;
+    s.deps.events.on(s.player, 'stopped', () => { seen = s.player.currentTime(); });
+    await s.player.stop();
+    assert.equal(seen, 77000);
+});
+
+// playbackmanager onPlaybackError calls onPlaybackStopped (:3528) and then destroyPlayer (:3588),
+// so destroy must not fire stopped a second time.
+test('error after playing runs stop handling once', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    let stopHandling = 0;
+    s.deps.events.on(s.player, 'stopped', () => { stopHandling++; });
+    s.deps.events.on(s.player, 'error', () => {
+        stopHandling++;
+        s.player.destroy();
+    });
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    s.player.destroy();
+    await s.player.stop();
+    assert.equal(stopHandling, 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('destroy during startup resolves play and fires no stopped', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.player.destroy();
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(count(s.m, 'play'), 0);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+});
+
+test('pause and seek before the first frame are ignored', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.player.pause();
+    s.player.currentTime(30000);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'pause'), 0);
+    assert.equal(count(s.m, 'seekTo'), 0);
+    assert.equal(s.player.paused(), false);
+    // The session's state guard refuses calls before they reach the mock, so check its log too.
+    const refused = s.ctx.JellyfinTizen.log.entries().filter((e) => e.msg.indexOf('call refused') >= 0);
+    assert.equal(refused.length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('play without webapis returns a rejected promise', async (t) => {
+    const s = await setup(t, { noAvplay: true });
+    let threw = false;
+    let p;
+    try {
+        p = s.player.play({ url: URL_SECRET });
+    } catch (e) {
+        threw = true;
+    }
+    assert.equal(threw, false);
+    const result = await outcome(p);
+    assert.equal(result.ok, false);
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+});
+
+test('seekable is false only for a progressive transcode', async (t) => {
+    const s = await setup(t);
+    const cases = [
+        [{ playMethod: 'Transcode', url: 'http://host/videos/1/stream.mkv?x=1' }, false],
+        [{ playMethod: 'Transcode', url: 'http://host/videos/1/stream.mp4?Segment=a.m3u8' }, false],
+        [{ playMethod: 'Transcode', url: 'http://host/videos/1/MASTER.M3U8?api_key=k' }, true],
+        [{ playMethod: 'DirectStream', url: 'http://host/videos/1/stream.mkv' }, true],
+        [{ playMethod: 'DirectPlay', url: 'http://host/videos/1/stream.mkv' }, true]
+    ];
+    for (const [options, expected] of cases) {
+        await startPlayback(s, options);
+        assert.equal(s.player.seekable(), expected, options.url);
+    }
+});
+
+const ITEM = { Id: 'item-1', ServerId: 'server-1' };
+const OTHER = { Id: 'item-2', ServerId: 'server-1' };
+const START_TICKS = 50000000;
+const TRANSCODE = { playMethod: 'Transcode', url: 'http://host/videos/1/master.m3u8?api_key=k' };
+const FALLBACK_TOAST = 'Samsung AVPlay failed, switching to HTML5 player';
+
+// One playbackManager attempt whose play() rejects before the first frame.
+async function failStartup(s, item, extra) {
+    const p = outcome(s.player.play(Object.assign({
+        url: URL_SECRET, playMethod: 'DirectPlay', item: item, playerStartPositionTicks: START_TICKS
+    }, extra || {})));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    assert.equal((await p).ok, false);
+    await settle();
+}
+
+// playbackManager: direct play fails, its transcode retry fails, then it stops and destroys.
+async function failTwiceAndGiveUp(s, item) {
+    await failStartup(s, item);
+    s.t.mock.timers.tick(100);
+    await failStartup(s, item, TRANSCODE);
+    s.player.destroy();
+}
+
+async function setupFallback(t, opts) {
+    const s = await setup(t, opts);
+    s.t = t;
+    return s;
+}
+
+test('startup failure twice triggers exactly one replay with html5 eligible', async (t) => {
+    const s = await setupFallback(t);
+    const plays = s.deps.playbackManager.plays;
+    await failStartup(s, ITEM);
+    t.mock.timers.tick(100);
+    // playbackManager's transcode retry still runs on this player, so nothing is banned yet.
+    assert.equal(s.player.canPlayItem(ITEM), true);
+    await failStartup(s, ITEM, TRANSCODE);
+    t.mock.timers.tick(100);
+    assert.equal(plays.length, 0);
+    s.player.destroy();
+    assert.equal(plays.length, 0);
+    assert.deepEqual(s.deps.toasts, []);
+    t.mock.timers.tick(1);
+    assert.equal(plays.length, 1);
+    assert.equal(plays[0].items.length, 1);
+    assert.equal(plays[0].items[0], ITEM);
+    assert.equal(plays[0].startPositionTicks, START_TICKS);
+    assert.deepEqual(s.deps.toasts, [FALLBACK_TOAST]);
+    assert.equal(s.player.canPlayItem(ITEM), false);
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(plays.length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('fallback off does not replay', async (t) => {
+    const s = await setupFallback(t, { fallback: false });
+    await failTwiceAndGiveUp(s, ITEM);
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+    assert.deepEqual(s.deps.toasts, []);
+    // Spec 4.2: with fallback off the manual engine choice stays in force.
+    assert.equal(s.player.canPlayItem(ITEM), true);
+});
+
+test('failure after playing does not mark failed', async (t) => {
+    const s = await setupFallback(t);
+    await startPlayback(s, { item: ITEM });
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+    assert.equal(s.player.canPlayItem(ITEM), true);
+});
+
+test('second failure of same item never replays again', async (t) => {
+    const s = await setupFallback(t);
+    await failTwiceAndGiveUp(s, ITEM);
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 1);
+    await failTwiceAndGiveUp(s, ITEM);
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 1);
+    assert.equal(s.deps.toasts.length, 1);
+});
+
+test('aborted or superseded startup never marks failed', async (t) => {
+    const s = await setupFallback(t);
+    const base = { url: URL_SECRET, playMethod: 'DirectPlay', item: ITEM };
+
+    const stopped = outcome(s.player.play(base));
+    await settle();
+    await s.player.stop();
+    assert.deepEqual(await stopped, { ok: true });
+    assert.equal(s.player.canPlayItem(ITEM), true);
+
+    const superseded = outcome(s.player.play(base));
+    await settle();
+    const next = outcome(s.player.play(Object.assign({}, base, { item: OTHER })));
+    assert.deepEqual(await superseded, { ok: true });
+    await settle();
+    assert.equal(s.player.canPlayItem(ITEM), true);
+    await s.player.stop();
+    assert.deepEqual(await next, { ok: true });
+
+    const destroyed = outcome(s.player.play(base));
+    await settle();
+    s.player.destroy();
+    assert.deepEqual(await destroyed, { ok: true });
+    t.mock.timers.tick(1);
+    assert.equal(s.player.canPlayItem(ITEM), true);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+});
+
+test('url item without an id is never banned or replayed', async (t) => {
+    const s = await setupFallback(t);
+    const urlItem = { Url: 'http://host/clip.mp4', MediaType: 'Video', Name: 'clip' };
+    await failStartup(s, urlItem);
+    // playbackmanager.js:2655-2668: a rejected url-item play ends in self.stop(player).
+    await s.player.stop();
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+    assert.deepEqual(s.deps.toasts, []);
+    assert.equal(s.player.canPlayItem(urlItem), true);
+
+    await failStartup(s, urlItem);
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+    assert.equal(s.player.canPlayItem(urlItem), true);
+});
+
+test('give-up without a usable playbackManager does not ban the item', async (t) => {
+    const s = await setupFallback(t);
+    delete s.deps.playbackManager.play;
+    await failTwiceAndGiveUp(s, ITEM);
+    t.mock.timers.tick(1);
+    assert.deepEqual(s.deps.toasts, []);
+    assert.equal(s.player.canPlayItem(ITEM), true);
+});
+
+test('replay is asynchronous and runs only after destroy returns', async (t) => {
+    const s = await setupFallback(t);
+    const order = [];
+    s.deps.playbackManager.play = function (options) {
+        // playbackManager picks the player again here, so AVPlay must already decline the item.
+        assert.equal(s.player.canPlayItem(options.items[0]), false);
+        order.push('replay');
+        return Promise.resolve();
+    };
+    await failStartup(s, ITEM);
+    t.mock.timers.tick(100);
+    await failStartup(s, ITEM, TRANSCODE);
+    t.mock.timers.tick(100);
+    assert.deepEqual(order, []);
+    s.player.destroy();
+    order.push('destroyed');
+    t.mock.timers.tick(1);
+    assert.deepEqual(order, ['destroyed', 'replay']);
+});
+
+test('stop after a startup failure cancels the fallback', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM);
+    await s.player.stop();
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+});
+
+test('a successful transcode retry cancels the fallback', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM);
+    t.mock.timers.tick(100);
+    await startPlayback(s, Object.assign({ item: ITEM }, TRANSCODE));
+    assert.equal(s.player.canPlayItem(ITEM), true);
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+    assert.deepEqual(s.deps.toasts, []);
+    assert.equal(s.player.canPlayItem(ITEM), true);
+});
+
+// playbackManager answers a mid-playback error with a transcode retry on this player
+// (playbackmanager.js:3496-3526). When that retry cannot start and playbackManager gives up,
+// the item falls back exactly as for a first-start failure.
+test('mid-playback error then a failed retry start falls back once with fallback on', async (t) => {
+    const s = await setupFallback(t);
+    const resumeTicks = 120000000;
+    await startPlayback(s, { item: ITEM });
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    t.mock.timers.tick(100);
+    assert.equal(s.player.canPlayItem(ITEM), true);
+    await failStartup(s, ITEM, Object.assign({ playerStartPositionTicks: resumeTicks }, TRANSCODE));
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    const plays = s.deps.playbackManager.plays;
+    assert.equal(plays.length, 1);
+    assert.equal(plays[0].items[0], ITEM);
+    assert.equal(plays[0].startPositionTicks, resumeTicks);
+    assert.equal(s.player.canPlayItem(ITEM), false);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('constructor hands the jellyfin-web confirm to client settings', async (t) => {
+    const s = await setup(t);
+    const got = [];
+    const Player = await s.ctx.TizenAvplayPlayer();
+    s.ctx.JellyfinTizen.clientSettings = { setConfirm(fn) { got.push(fn); } };
+    new Player(s.deps);
+    assert.equal(got.length, 1);
+    assert.equal(got[0], s.deps.confirm);
+    new Player(Object.assign({}, s.deps, { confirm: undefined }));
+    assert.equal(got.length, 1);
+    delete s.ctx.JellyfinTizen.clientSettings;
+    assert.doesNotThrow(() => new Player(s.deps));
+});
+
+const MODERN_UA = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/537.36';
+
+const MKV_SOURCE = {
+    Container: 'mkv',
+    MediaStreams: [
+        { Index: 0, Type: 'Video', Codec: 'h264' },
+        { Index: 1, Type: 'Audio', Codec: 'truehd', Language: 'eng' },
+        { Index: 2, Type: 'Audio', Codec: 'ac3', Language: 'eng' },
+        { Index: 3, Type: 'Audio', Codec: 'aac', Language: 'ger' },
+        { Index: 4, Type: 'Subtitle', Codec: 'srt', Language: 'eng' }
+    ]
+};
+
+const MKV_NATIVE = [
+    { index: 0, type: 'VIDEO', extra_info: '{"fourCC":"H264"}' },
+    { index: 1, type: 'AUDIO', extra_info: '{"language":"eng","fourCC":"ac-3","channels":6}' },
+    { index: 2, type: 'AUDIO', extra_info: '{"language":"ger","fourCC":"mp4a","channels":2}' }
+];
+
+function selectTrackCalls(m) {
+    return m.calls.filter((c) => c[0] === 'setSelectTrack').map((c) => c[1]);
+}
+
+test('direct play maps audio streams and switches to the native track', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    assert.equal(s.player.canSetAudioStreamIndex(), true);
+
+    await s.player.setAudioStreamIndex(3);
+    await settle();
+    await s.player.setAudioStreamIndex(2);
+    await settle();
+    assert.deepEqual(selectTrackCalls(s.m), [['AUDIO', 2], ['AUDIO', 1]]);
+    assert.equal(fired(s, 'error').length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a transcode never switches audio natively', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, {
+        url: 'http://10.0.0.5:8096/videos/abc/master.m3u8?api_key=SECRET',
+        playMethod: 'Transcode',
+        mediaSource: MKV_SOURCE
+    });
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+});
+
+test('no native audio switch before the first frame or after stop', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', mediaSource: MKV_SOURCE }));
+    await settle();
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 0);
+    await p;
+    assert.equal(s.player.canSetAudioStreamIndex(), true);
+    s.player.stop();
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+});
+
+test('a track count mismatch disables the native audio switch', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE.slice(0, 2));
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+});
+
+test('a failed native switch fires error with MEDIA_NOT_SUPPORTED', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    s.m.api.setSelectTrack = function () {
+        const err = new Error('native');
+        err.name = 'UnknownError';
+        throw err;
+    };
+    await s.player.setAudioStreamIndex(3);
+    await settle();
+    const errors = fired(s, 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].args[0].type, 'MEDIA_NOT_SUPPORTED');
+    assert.equal(errors[0].args[0].name, 'NotSupportedError');
+});
+
+test('a profile that allows every audio codec disables the native audio switch', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    s.deps.appHost.getDeviceProfile = function () {
+        return Promise.resolve({ DirectPlayProfiles: [{ Container: 'mkv', Type: 'Video', VideoCodec: 'h264' }] });
+    };
+    await s.player.getDeviceProfile({});
+    // A guessed codec list would pair these two tracks; without the profile's own list it must not.
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+    assert.deepEqual(selectTrackCalls(s.m), []);
+});
+
+test('a new play rebuilds the audio mapping', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    assert.equal(s.player.canSetAudioStreamIndex(), true);
+    s.player.stop();
+    await settle();
+    s.m.setTrackInfo(MKV_NATIVE.slice(0, 2));
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+});
+
+test('the mapping uses the profile resolved before play, not a later getDeviceProfile call', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    // playbackManager asks the active player for a profile during playback, e.g. in setAudioStreamIndex.
+    s.deps.appHost.getDeviceProfile = function () {
+        return Promise.resolve({ DirectPlayProfiles: [] });
+    };
+    await s.player.getDeviceProfile({});
+    assert.equal(s.player.canSetAudioStreamIndex(), true);
+    await s.player.setAudioStreamIndex(3);
+    await settle();
+    assert.deepEqual(selectTrackCalls(s.m), [['AUDIO', 2]]);
+
+    s.player.stop();
+    await settle();
+    await startPlayback(s, { mediaSource: MKV_SOURCE });
+    assert.equal(s.player.canSetAudioStreamIndex(), false);
+});
+
+const MP4_SOURCE = {
+    Container: 'mp4',
+    MediaStreams: [
+        { Index: 0, Type: 'Video', Codec: 'h264' },
+        { Index: 1, Type: 'Audio', Codec: 'ac3', Language: 'eng' },
+        { Index: 2, Type: 'Audio', Codec: 'aac', Language: 'ger' }
+    ]
+};
+
+const MP4_NATIVE_AAC = { index: 1, type: 'AUDIO', extra_info: '{"language":"ger","fourCC":"mp4a"}' };
+
+test('playable codecs come from the preset-applied profile', async (t) => {
+    const source = MP4_SOURCE;
+    const native = [MP4_NATIVE_AAC];
+    // The legacy preset keeps only aac and mp3, so the AC3 stream is not expected natively.
+    const legacy = await setup(t);
+    await legacy.player.getDeviceProfile({});
+    legacy.m.setTrackInfo(native);
+    await startPlayback(legacy, { mediaSource: source });
+    assert.equal(legacy.player.canSetAudioStreamIndex(), true);
+    await legacy.player.setAudioStreamIndex(2);
+    await settle();
+    assert.deepEqual(selectTrackCalls(legacy.m), [['AUDIO', 1]]);
+});
+
+test('without a resolved profile there is no mapping, even where the counts would agree', async (t) => {
+    const source = MP4_SOURCE;
+    const native = [MP4_NATIVE_AAC];
+    const fallback = await setup(t);
+    fallback.m.setTrackInfo([{ index: 0, type: 'AUDIO', extra_info: '{"language":"eng"}' }, native[0]]);
+    await startPlayback(fallback, { mediaSource: source });
+    assert.equal(fallback.player.canSetAudioStreamIndex(), false);
+});
+
+const SUB_URL = '/Videos/abc123/abc123/Subtitles/4/0/Stream.vtt?api_key=SECRET';
+
+function subtitleSource(extra) {
+    return Object.assign({
+        Container: 'mkv',
+        MediaStreams: [
+            { Index: 0, Type: 'Video', Codec: 'h264' },
+            { Index: 1, Type: 'Audio', Codec: 'aac' },
+            { Index: 3, Type: 'Subtitle', Codec: 'pgssub', DeliveryMethod: 'Encode', IsTextSubtitleStream: false },
+            { Index: 4, Type: 'Subtitle', Codec: 'srt', DeliveryMethod: 'External', DeliveryUrl: SUB_URL, IsTextSubtitleStream: true },
+            { Index: 5, Type: 'Subtitle', Codec: 'srt', DeliveryMethod: 'Embed', IsTextSubtitleStream: true },
+            { Index: 6, Type: 'Subtitle', Codec: 'ass', DeliveryMethod: 'External', DeliveryUrl: SUB_URL.replace('/4/', '/6/'), IsTextSubtitleStream: true }
+        ]
+    }, extra || {});
+}
+
+const SUB_ITEM = { Id: 'item1', ServerId: 'server1' };
+
+function trackEvents(list) {
+    return JSON.stringify({ TrackEvents: list });
+}
+
+const CUE_1_3 = { StartPositionTicks: 10000000, EndPositionTicks: 30000000, Text: 'hello' };
+
+function overlays(s) {
+    return s.ctx.document.body.children.filter((c) => c.className === 'avplay-subtitles');
+}
+
+function overlayText(s) {
+    const list = overlays(s);
+    assert.ok(list.length <= 1, 'one overlay at most');
+    if (!list.length) return null;
+    const inner = list[0].children[0];
+    if (inner.style.display === 'none') return '';
+    return inner.children.map((c) => (c.tagName === 'BR' ? '\n' : c.textContent)).join('');
+}
+
+// Lets the 4 Hz gate open so the next playtime emits a timeupdate.
+function playtime(t, s, ms) {
+    t.mock.timers.tick(250);
+    s.m.setCurrentTime(ms);
+    s.m.fire('oncurrentplaytime', ms);
+}
+
+async function startWithSubtitles(t, s, options) {
+    await startPlayback(s, Object.assign({ item: SUB_ITEM, mediaSource: subtitleSource() }, options || {}));
+}
+
+test('an external subtitle is fetched as .js track events and shown on timeupdate', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    assert.equal(overlays(s).length, 0);
+    s.player.setSubtitleStreamIndex(4);
+    assert.equal(s.xhr.length, 1);
+    assert.equal(s.deps.subtitleUrls[0].stream.Index, 4);
+    assert.equal(s.deps.subtitleUrls[0].serverId, 'server1');
+    assert.equal(s.xhr[0].method, 'GET');
+    assert.equal(s.xhr[0].url, 'http://10.0.0.5:8096/Videos/abc123/abc123/Subtitles/4/0/Stream.js?api_key=SECRET');
+    assert.equal(s.xhr[0].sent, true);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), 'hello');
+    playtime(t, s, 4000);
+    assert.equal(overlayText(s), '');
+    const logs = JSON.stringify(s.ctx.JellyfinTizen.log.entries());
+    assert.equal(logs.indexOf('SECRET'), -1);
+});
+
+test('subtitle time includes the transcoding offset', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s, {
+        url: 'http://host/videos/1/stream.mkv',
+        playMethod: 'Transcode',
+        transcodingOffsetTicks: 300000000
+    });
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([{ StartPositionTicks: 310000000, EndPositionTicks: 330000000, Text: 'later' }]));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), 'later');
+});
+
+test('index -1 clears the overlay and drops the request in flight', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), 'hello');
+    s.player.setSubtitleStreamIndex(-1);
+    assert.equal(overlayText(s), '');
+    s.player.setSubtitleStreamIndex(4);
+    s.player.setSubtitleStreamIndex(-1);
+    assert.equal(s.xhr[1].aborted, true);
+    s.xhr[1].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 2100);
+    assert.equal(overlayText(s), '');
+});
+
+test('a newer selection wins over an older response', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.player.setSubtitleStreamIndex(4);
+    assert.equal(s.xhr[0].aborted, true);
+    s.xhr[1].respond(200, trackEvents([{ StartPositionTicks: 10000000, EndPositionTicks: 30000000, Text: 'new' }]));
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), 'new');
+});
+
+test('burned-in, embedded and unknown subtitle streams are not fetched', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), 'hello');
+    s.player.setSubtitleStreamIndex(3);
+    s.player.setSubtitleStreamIndex(5);
+    s.player.setSubtitleStreamIndex(99);
+    assert.equal(s.xhr.length, 1);
+    assert.equal(overlayText(s), '');
+});
+
+test('network errors and malformed responses log a warning and never throw', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    assert.doesNotThrow(() => s.xhr[0].fail());
+    s.player.setSubtitleStreamIndex(4);
+    assert.doesNotThrow(() => s.xhr[1].respond(200, '<html>not json'));
+    s.player.setSubtitleStreamIndex(4);
+    assert.doesNotThrow(() => s.xhr[2].respond(404, ''));
+    s.player.setSubtitleStreamIndex(4);
+    assert.doesNotThrow(() => s.xhr[3].respond(200, 'null'));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), '');
+    const warnings = s.ctx.JellyfinTizen.log.entries().filter((e) => e.level === 'warn' && /subtitle/i.test(e.msg));
+    assert.ok(warnings.length >= 3);
+    assert.equal(JSON.stringify(s.ctx.JellyfinTizen.log.entries()).indexOf('SECRET'), -1);
+});
+
+test('a subtitle response after stop is ignored and stop removes the overlay', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    assert.equal(overlays(s).length, 1);
+    await s.player.stop();
+    assert.equal(overlays(s).length, 0);
+    assert.equal(s.xhr[0].aborted, true);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    assert.equal(overlays(s).length, 0);
+});
+
+test('destroy removes the overlay and a new play starts without one', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    await s.player.destroy();
+    assert.equal(overlays(s).length, 0);
+    await startWithSubtitles(t, s);
+    assert.equal(overlays(s).length, 0);
+});
+
+test('a new play without stop replaces the previous overlay', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    await startWithSubtitles(t, s);
+    assert.equal(overlays(s).length, 0);
+    assert.equal(s.xhr[0].aborted, true);
+});
+
+test('the default external subtitle is selected on the first frame', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({
+        url: URL_SECRET, playMethod: 'DirectPlay', item: SUB_ITEM,
+        mediaSource: subtitleSource({ DefaultSubtitleStreamIndex: 4 })
+    }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    assert.equal(s.xhr.length, 0);
+    s.m.fire('oncurrentplaytime', 0);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(s.xhr.length, 1);
+    assert.match(s.xhr[0].url, /Stream\.js/);
+});
+
+test('a burned-in or missing default subtitle is not fetched', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s, { mediaSource: subtitleSource({ DefaultSubtitleStreamIndex: 3 }) });
+    await startWithSubtitles(t, s, { mediaSource: subtitleSource({ DefaultSubtitleStreamIndex: -1 }) });
+    await startWithSubtitles(t, s, { mediaSource: subtitleSource({ DefaultSubtitleStreamIndex: 42 }) });
+    assert.equal(s.xhr.length, 0);
+});
+
+test('a selection made during startup is not replaced by the default', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({
+        url: URL_SECRET, playMethod: 'DirectPlay', item: SUB_ITEM,
+        mediaSource: subtitleSource({ DefaultSubtitleStreamIndex: 4 })
+    }));
+    await settle();
+    s.player.setSubtitleStreamIndex(-1);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 0);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(s.xhr.length, 0);
+});
+
+test('subtitle offset follows the html player contract', async (t) => {
+    const s = await setup(t);
+    assert.equal('setSubtitleOffset' in s.player, true);
+    await startWithSubtitles(t, s);
+    assert.equal(s.player.getSubtitleOffset(), 0);
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), false);
+    s.player.enableShowingSubtitleOffset();
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), true);
+    s.player.disableShowingSubtitleOffset();
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), false);
+
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 500);
+    assert.equal(overlayText(s), '');
+    // jellyfin-web subtracts the offset from the cue times, so +1.5 s shows the cue earlier.
+    s.player.setSubtitleOffset(1.5);
+    assert.equal(s.player.getSubtitleOffset(), 1.5);
+    assert.equal(overlayText(s), 'hello');
+    s.player.setSubtitleOffset('not a number');
+    assert.equal(s.player.getSubtitleOffset(), 1.5);
+    s.player.enableShowingSubtitleOffset();
+    s.player.resetSubtitleOffset();
+    assert.equal(s.player.getSubtitleOffset(), 0);
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), false);
+    assert.equal(overlayText(s), '');
+});
+
+test('an offset set before the track loads applies to it, and play keeps it only on request', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.player.setSubtitleOffset(1.5);
+    s.player.enableShowingSubtitleOffset();
+    await startWithSubtitles(t, s, { resetSubtitleOffset: false });
+    assert.equal(s.player.getSubtitleOffset(), 1.5);
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), true);
+    // The restarted stream keeps the same track, so its offset stays (htmlVideoPlayer setTrackForDisplay).
+    s.player.setSubtitleStreamIndex(4);
+    assert.equal(s.player.getSubtitleOffset(), 1.5);
+    s.xhr[1].respond(200, trackEvents([CUE_1_3]));
+    playtime(t, s, 500);
+    assert.equal(overlayText(s), 'hello');
+
+    await startWithSubtitles(t, s);
+    assert.equal(s.player.getSubtitleOffset(), 0);
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), false);
+});
+
+test('the user subtitle appearance styles the overlay', async (t) => {
+    const s = await setup(t);
+    const asked = [];
+    s.deps.appSettings.get = function (key, userId) {
+        asked.push([key, userId]);
+        return JSON.stringify({ textSize: 'large', textColor: '#ffff00', textBackground: 'black', dropShadow: 'none' });
+    };
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    assert.deepEqual(asked, [['localplayersubtitleappearance3', 'user1']]);
+    const inner = overlays(s)[0].children[0];
+    assert.equal(inner.style.fontSize, '1.72em');
+    assert.equal(inner.style.color, '#ffff00');
+    assert.equal(inner.style.backgroundColor, 'black');
+    assert.equal(inner.style.textShadow, 'none');
+});
+
+test('missing or broken appearance settings keep the stylesheet defaults', async (t) => {
+    for (const variant of ['null', 'garbage', 'throws', 'noServer']) {
+        const s = await setup(t);
+        s.deps.appSettings.get = function () {
+            if (variant === 'throws') throw new Error('boom');
+            return variant === 'garbage' ? '{not json' : null;
+        };
+        if (variant === 'noServer') {
+            s.deps.ServerConnections.currentApiClient = function () { return null; };
+        }
+        await startWithSubtitles(t, s);
+        assert.doesNotThrow(() => s.player.setSubtitleStreamIndex(4), variant);
+        const inner = overlays(s)[0].children[0];
+        assert.equal(inner.style.fontSize, undefined, variant);
+        assert.equal(inner.style.color, undefined, variant);
+        t.mock.timers.reset();
+    }
+});
+
+test('the player never writes html', () => {
+    const source = fs.readFileSync('src/avplay/player.js', 'utf8');
+    assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(source), false);
+});
+
+function visibilityListeners(s) {
+    return s.ctx.document.listeners.filter((l) => l.type === 'visibilitychange');
+}
+
+function setHidden(s, hidden) {
+    s.ctx.document.hidden = hidden;
+    visibilityListeners(s).slice().forEach((l) => l.fn({ type: 'visibilitychange' }));
+}
+
+test('hidden suspends and visible restores when the native methods exist', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    assert.equal(count(s.m, 'suspend'), 1);
+    assert.equal(count(s.m, 'pause'), 0);
+    setHidden(s, true);
+    await settle();
+    assert.equal(count(s.m, 'suspend'), 1);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 1);
+    assert.equal(count(s.m, 'play'), 1);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('hidden pauses when suspend is missing', async (t) => {
+    const s = await setup(t, { mock: { omit: ['suspend', 'restore'] } });
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(fired(s, 'pause').length, 1);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'play'), 2);
+    assert.equal(fired(s, 'unpause').length, 1);
+    assert.equal(s.player.paused(), false);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('visible resumes only if it was playing', async (t) => {
+    const s = await setup(t, { mock: { omit: ['suspend', 'restore'] } });
+    await startPlayback(s);
+    s.player.pause();
+    await settle();
+    setHidden(s, true);
+    await settle();
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(count(s.m, 'play'), 1);
+    assert.equal(s.player.paused(), true);
+    assert.equal(fired(s, 'unpause').length, 0);
+});
+
+test('visibility changes during startup or after stop are ignored', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    setHidden(s, true);
+    setHidden(s, false);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 0);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(count(s.m, 'suspend'), 0);
+    assert.equal(count(s.m, 'restore'), 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('listener removed after stop', async (t) => {
+    const s = await setup(t);
+    assert.equal(visibilityListeners(s).length, 0);
+    await startPlayback(s);
+    assert.equal(visibilityListeners(s).length, 1);
+    await startPlayback(s);
+    assert.equal(visibilityListeners(s).length, 1);
+    await s.player.stop();
+    assert.equal(visibilityListeners(s).length, 0);
+    await startPlayback(s);
+    await s.player.destroy();
+    assert.equal(visibilityListeners(s).length, 0);
+});
+
+test('a failed startup removes the visibility listener', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    assert.equal(visibilityListeners(s).length, 1);
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    await p;
+    assert.equal(visibilityListeners(s).length, 0);
+});
+
+test('stop while suspended closes the player and the next play starts clean', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    await s.player.stop();
+    s.ctx.document.hidden = false;
+    await startPlayback(s);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+function statsMap(result) {
+    assert.equal(result.categories.length, 1);
+    assert.equal(result.categories[0].type, 'mediainfo');
+    const out = {};
+    result.categories[0].stats.forEach((st) => {
+        assert.equal(typeof st.label, 'string');
+        assert.equal(typeof st.value, 'string');
+        out[st.label] = st.value;
+    });
+    return out;
+}
+
+test('getStats reports unavailable for dropped frames', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setDuration(5400000);
+    s.m.setCurrentTime(65000);
+    await startPlayback(s, {
+        url: 'http://host/videos/1/stream.mkv?api_key=SECRET',
+        playMethod: 'Transcode',
+        transcodingOffsetTicks: 600000000
+    });
+    s.m.fire('onbufferingstart');
+    const stats = statsMap(await s.player.getStats());
+    assert.equal(stats['Dropped frames'], 'unavailable');
+    assert.equal(stats.Engine, 'Samsung AVPlay');
+    assert.equal(stats.Preset, s.ctx.JellyfinTizen.settings.resolvePreset('automatic', MODERN_UA));
+    assert.equal(stats['Play method'], 'Transcode');
+    assert.equal(stats.Position, '0:02:05');
+    assert.equal(stats.Duration, '1:30:00');
+    assert.equal(stats.Buffering, 'yes');
+    assert.equal(stats['Startup retries'], '0');
+    assert.equal(stats['Last error'], 'none');
+    s.m.fire('onbufferingcomplete');
+    assert.equal(statsMap(await s.player.getStats()).Buffering, 'no');
+    assert.equal(JSON.stringify(await s.player.getStats()).indexOf('SECRET'), -1);
+    assert.equal(JSON.stringify(await s.player.getStats()).indexOf('http'), -1);
+});
+
+test('getStats never fabricates what the player does not know', async (t) => {
+    const s = await setup(t);
+    assert.deepEqual(JSON.parse(JSON.stringify(await s.player.getStats())), { categories: [] });
+    s.m.setDuration(0);
+    await startPlayback(s, { playMethod: undefined });
+    const stats = statsMap(await s.player.getStats());
+    assert.equal(stats.Preset, 'unavailable');
+    assert.equal(stats['Play method'], 'unavailable');
+    assert.equal(stats.Duration, 'unavailable');
+    await s.player.stop();
+    assert.deepEqual(JSON.parse(JSON.stringify(await s.player.getStats())), { categories: [] });
+});
+
+test('getStats counts startup retries of one item and keeps the last error', async (t) => {
+    const s = await setup(t);
+    const item = { Id: 'item1' };
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', item: item }));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    await p;
+    await startPlayback(s, { playMethod: 'Transcode', item: item });
+    let stats = statsMap(await s.player.getStats());
+    assert.equal(stats['Startup retries'], '1');
+    assert.equal(stats['Last error'], 'MEDIA_NOT_SUPPORTED');
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    stats = statsMap(await s.player.getStats());
+    assert.equal(stats['Last error'], 'NETWORK_ERROR');
+    await s.player.stop();
+    await startPlayback(s, { item: { Id: 'item2' } });
+    stats = statsMap(await s.player.getStats());
+    assert.equal(stats['Startup retries'], '0');
+    assert.equal(stats['Last error'], 'none');
+});
+
+function nativeThrows(s, name, errName) {
+    s.m.api[name] = function () {
+        const err = new Error(name + ' refused');
+        err.name = errName || 'InvalidStateError';
+        throw err;
+    };
+}
+
+test('a failed restore fires one error so playbackManager can recover', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    nativeThrows(s, 'restore');
+    setHidden(s, false);
+    await settle();
+    const errors = fired(s, 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].args[0].type, 'MEDIA_DECODE_ERROR');
+    setHidden(s, true);
+    await settle();
+    setHidden(s, false);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+});
+
+test('a restore dropped by stop fires no error', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    nativeThrows(s, 'restore');
+    setHidden(s, false);
+    await s.player.stop();
+    await settle();
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('a refused suspend pauses instead and resumes on visible', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    nativeThrows(s, 'suspend');
+    setHidden(s, true);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(fired(s, 'pause').length, 1);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 0);
+    assert.equal(fired(s, 'unpause').length, 1);
+    assert.equal(s.player.paused(), false);
+    assert.equal(fired(s, 'error').length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a refused suspend of a paused video keeps it paused', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.player.pause();
+    await settle();
+    nativeThrows(s, 'suspend');
+    setHidden(s, true);
+    await settle();
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(fired(s, 'unpause').length, 0);
+    assert.equal(s.player.paused(), true);
+});
+
+test('visible before a refused suspend settles neither restores nor pauses', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    nativeThrows(s, 'suspend');
+    setHidden(s, true);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 0);
+    assert.equal(count(s.m, 'pause'), 0);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('hidden during startup suspends right after the first frame', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    setHidden(s, true);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 0);
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'suspend'), 1);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('hidden during startup pauses after the first frame when suspend is missing', async (t) => {
+    const s = await setup(t, { mock: { omit: ['suspend', 'restore'] } });
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    setHidden(s, true);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 0);
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    setHidden(s, false);
+    await settle();
+    assert.equal(fired(s, 'unpause').length, 1);
+});
+
+test('a subtitle selected while paused is drawn when it loads', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    playtime(t, s, 2000);
+    s.player.pause();
+    await settle();
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3]));
+    assert.equal(overlayText(s), 'hello');
+});
+
+test('a seek redraws the overlay at the target, also while paused', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.xhr[0].respond(200, trackEvents([CUE_1_3, { StartPositionTicks: 50000000, EndPositionTicks: 60000000, Text: 'five' }]));
+    playtime(t, s, 2000);
+    assert.equal(overlayText(s), 'hello');
+    s.player.pause();
+    await settle();
+    s.player.currentTime(5500);
+    // The old cue must not stay up while the seek is in flight, even if a stale playtime arrives.
+    assert.equal(overlayText(s), 'five');
+    t.mock.timers.tick(250);
+    s.m.fire('oncurrentplaytime', 2000);
+    assert.equal(overlayText(s), 'five');
+    s.m.resolveSeek();
+    await settle();
+    assert.equal(overlayText(s), 'five');
+});
+
+test('a failing overlay never keeps play from settling', async (t) => {
+    const s = await setup(t);
+    s.ctx.JellyfinTizen.SubtitleOverlay = function () { throw new Error('no dom'); };
+    const p = outcome(s.player.play({
+        url: URL_SECRET, playMethod: 'DirectPlay', item: SUB_ITEM,
+        mediaSource: subtitleSource({ DefaultSubtitleStreamIndex: 4 })
+    }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    assert.doesNotThrow(() => s.m.fire('oncurrentplaytime', 0));
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(fired(s, 'playing').length, 1);
+    assert.equal(s.xhr.length, 0);
+});
+
+test('selecting a different subtitle track resets the offset, the same track keeps it', async (t) => {
+    const s = await setup(t);
+    await startWithSubtitles(t, s);
+    s.player.setSubtitleStreamIndex(4);
+    s.player.setSubtitleOffset(2);
+    s.player.enableShowingSubtitleOffset();
+    s.player.setSubtitleStreamIndex(4);
+    assert.equal(s.player.getSubtitleOffset(), 2);
+    s.player.setSubtitleStreamIndex(6);
+    assert.equal(s.player.getSubtitleOffset(), 0);
+    assert.equal(s.player.isShowingSubtitleOffsetEnabled(), false);
+    s.player.setSubtitleOffset(1);
+    s.player.setSubtitleStreamIndex(-1);
+    s.player.setSubtitleStreamIndex(6);
+    assert.equal(s.player.getSubtitleOffset(), 0);
+});
+
+test('getStats reports position unavailable until the first frame', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    assert.equal(statsMap(await s.player.getStats()).Position, 'unavailable');
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 0);
+    await p;
+    assert.equal(statsMap(await s.player.getStats()).Position, '0:00:00');
+});
+
+test('getStats names its category so playerstats prints a header', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    const result = await s.player.getStats();
+    assert.equal(result.categories[0].name, 'AVPlay');
+});
+
+test('hide, show and hide again while a suspend waits behind a seek leaves the player suspended', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.player.currentTime(30000);
+    await settle();
+    setHidden(s, true);
+    setHidden(s, false);
+    setHidden(s, true);
+    await settle();
+    s.m.resolveSeek();
+    await settle();
+    assert.equal(count(s.m, 'suspend'), 2);
+    assert.equal(count(s.m, 'restore'), 0);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 1);
+    assert.deepEqual(names(s.m).slice(-3), ['suspend', 'suspend', 'restore']);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+function withDefaultAudio(index) {
+    return Object.assign({}, MKV_SOURCE, { DefaultAudioStreamIndex: index });
+}
+
+test('direct play selects the default audio stream on the first frame', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: withDefaultAudio(3) });
+    await settle();
+    assert.deepEqual(selectTrackCalls(s.m), [['AUDIO', 2]]);
+    assert.equal(fired(s, 'error').length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a default audio stream that is already playing is not selected again', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, { mediaSource: withDefaultAudio(2) });
+    await settle();
+    assert.deepEqual(selectTrackCalls(s.m), []);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('a default audio stream the native player reports as current is not selected again', async (t) => {
+    const r = await setup(t, { userAgent: MODERN_UA });
+    await r.player.getDeviceProfile({});
+    r.m.setTrackInfo(MKV_NATIVE);
+    r.m.setStreamInfo([{ index: 0, type: 'VIDEO' }, { index: 2, type: 'AUDIO' }]);
+    await startPlayback(r, { mediaSource: withDefaultAudio(3) });
+    await settle();
+    assert.deepEqual(selectTrackCalls(r.m), []);
+    assert.equal(fired(r, 'error').length, 0);
+});
+
+test('an unmapped default audio stream other than the first playable one restarts on the server', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE.slice(0, 2));
+    await startPlayback(s, { mediaSource: withDefaultAudio(3) });
+    await settle();
+    const errors = fired(s, 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].args[0].type, 'MEDIA_NOT_SUPPORTED');
+    assert.deepEqual(selectTrackCalls(s.m), []);
+});
+
+test('an unmapped default audio stream that is the first playable one plays as is', async (t) => {
+    const r = await setup(t, { userAgent: MODERN_UA });
+    await r.player.getDeviceProfile({});
+    r.m.setTrackInfo(MKV_NATIVE.slice(0, 2));
+    await startPlayback(r, { mediaSource: withDefaultAudio(2) });
+    await settle();
+    assert.equal(fired(r, 'error').length, 0);
+});
+
+test('a transcode never applies the default audio stream itself', async (t) => {
+    const s = await setup(t, { userAgent: MODERN_UA });
+    await s.player.getDeviceProfile({});
+    s.m.setTrackInfo(MKV_NATIVE);
+    await startPlayback(s, {
+        url: 'http://10.0.0.5:8096/videos/abc/master.m3u8?api_key=SECRET',
+        playMethod: 'Transcode',
+        mediaSource: withDefaultAudio(3)
+    });
+    await settle();
+    assert.deepEqual(selectTrackCalls(s.m), []);
+    assert.equal(fired(s, 'error').length, 0);
+});

@@ -1,0 +1,389 @@
+(function (window) {
+    'use strict';
+
+    var ns = window.JellyfinTizen = window.JellyfinTizen || {};
+
+    var TAG = 'AVPlay';
+    var ANY = ['NONE', 'IDLE', 'READY', 'PLAYING', 'PAUSED'];
+
+    // Samsung AVPlay reference "Constraint" blocks; a call outside these throws on the device.
+    // A method missing here is refused, so a new wrapper cannot skip the guard by accident.
+    var ALLOWED = {
+        open: ['NONE', 'IDLE'],
+        close: ANY,
+        prepare: ['IDLE', 'READY'],
+        prepareAsync: ['IDLE', 'READY'],
+        play: ['READY', 'PLAYING', 'PAUSED'],
+        pause: ['PLAYING', 'PAUSED'],
+        stop: ANY,
+        seekTo: ['IDLE', 'READY', 'PLAYING', 'PAUSED'],
+        jumpForward: ['READY', 'PLAYING', 'PAUSED'],
+        jumpBackward: ['READY', 'PLAYING', 'PAUSED'],
+        setDisplayRect: ['IDLE', 'READY', 'PLAYING', 'PAUSED'],
+        // setSelectTrack in READY is documented for Smooth Streaming; HLS behaviour not confirmed on a TV.
+        setSelectTrack: ['PLAYING', 'PAUSED'],
+        suspend: ['READY', 'PLAYING', 'PAUSED'],
+        restore: ['NONE', 'PLAYING', 'PAUSED'],
+        setListener: ANY
+    };
+
+    var STATE_AFTER = {
+        open: 'IDLE',
+        close: 'NONE',
+        prepare: 'READY',
+        play: 'PLAYING',
+        pause: 'PAUSED',
+        stop: 'IDLE'
+    };
+
+    function log() {
+        return ns.log;
+    }
+
+    function namedError(name, message) {
+        var err = new Error(message);
+        err.name = name;
+        return err;
+    }
+
+    function toError(e) {
+        if (e && typeof e === 'object' && e.name) {
+            return e;
+        }
+        return namedError('UnknownError', String(e));
+    }
+
+    function AvplaySession(api, opts) {
+        var o = opts || {};
+        this._api = api;
+        this._prepareTimeoutMs = o.prepareTimeoutMs || 20000;
+        this._seekTimeoutMs = o.seekTimeoutMs || 10000;
+        this._gen = 0;
+        this._tracked = 'NONE';
+        this._jobs = [];
+        this._busy = false;
+        this._pendingSeek = null;
+        this._abortPrepare = null;
+        this._abortSeek = null;
+    }
+
+    AvplaySession.prototype.generation = function () {
+        return this._gen;
+    };
+
+    AvplaySession.prototype.state = function () {
+        if (typeof this._api.getState !== 'function') {
+            return this._tracked;
+        }
+        try {
+            return this._api.getState();
+        } catch (e) {
+            return this._tracked;
+        }
+    };
+
+    // A job remembers the generation it was queued in. open() and close() bump the generation
+    // at call time, so work queued for the old item is skipped instead of reaching the API.
+    // Teardown jobs run regardless. An idle queue starts a job synchronously, so the first of
+    // several same-tick seeks is issued at once and only the later ones coalesce.
+    AvplaySession.prototype._enqueue = function (run, always) {
+        var self = this;
+        return new Promise(function (resolve, reject) {
+            self._jobs.push({ run: run, gen: self._gen, always: !!always, resolve: resolve, reject: reject });
+            self._pump();
+        });
+    };
+
+    AvplaySession.prototype._pump = function () {
+        var self = this;
+        while (!self._busy && self._jobs.length) {
+            var job = self._jobs.shift();
+            if (!job.always && job.gen !== self._gen) {
+                job.reject(namedError('AbortError', 'superseded by open or close'));
+                continue;
+            }
+            self._start(job);
+        }
+    };
+
+    AvplaySession.prototype._start = function (job) {
+        var self = this;
+        var result;
+        self._busy = true;
+        try {
+            result = Promise.resolve(job.run());
+        } catch (e) {
+            result = Promise.reject(toError(e));
+        }
+        result.then(function (value) {
+            self._busy = false;
+            job.resolve(value);
+            self._pump();
+        }, function (err) {
+            self._busy = false;
+            job.reject(err);
+            self._pump();
+        });
+    };
+
+    AvplaySession.prototype._call = function (name, args) {
+        var state = this.state();
+        var allowed = ALLOWED[name];
+        if (!allowed || allowed.indexOf(state) < 0) {
+            log().warn(TAG, 'call refused', { method: name, state: state });
+            throw namedError('InvalidStateError', name + ' is not allowed in ' + state);
+        }
+        var result = this._api[name].apply(this._api, args || []);
+        if (STATE_AFTER[name]) {
+            this._tracked = STATE_AFTER[name];
+        }
+        return result;
+    };
+
+    AvplaySession.prototype._tryCall = function (name) {
+        try {
+            this._call(name);
+        } catch (e) {
+            log().warn(TAG, name + ' failed during teardown', { error: e && e.name });
+        }
+    };
+
+    // Best effort: a failed stop must not keep the decoder running, so close is always tried
+    // and the session always ends usable for the next open.
+    AvplaySession.prototype._teardown = function () {
+        if (this.state() === 'NONE') {
+            this._tracked = 'NONE';
+            return false;
+        }
+        this._tryCall('stop');
+        this._tryCall('close');
+        this._tracked = 'NONE';
+        return true;
+    };
+
+    AvplaySession.prototype._invalidate = function () {
+        this._gen++;
+        if (this._abortPrepare) {
+            this._abortPrepare();
+        }
+        if (this._abortSeek) {
+            this._abortSeek();
+        }
+        var pending = this._pendingSeek;
+        if (!pending) {
+            return;
+        }
+        this._pendingSeek = null;
+        var err = namedError('AbortError', 'seek target dropped by open or close');
+        pending.superseded.forEach(function (waiter) {
+            waiter.reject(err);
+        });
+        pending.reject(err);
+    };
+
+    // Callbacks are looked up on the listener when they fire, so a replaced function is used.
+    // Only names present at open are registered with the device.
+    AvplaySession.prototype._wrapListener = function (listener, gen) {
+        var self = this;
+        var wrapped = {};
+        function wrap(key) {
+            return function () {
+                if (self._gen !== gen) {
+                    log().debug(TAG, 'stale callback dropped', { callback: key, generation: gen });
+                    return undefined;
+                }
+                if (typeof listener[key] !== 'function') {
+                    return undefined;
+                }
+                return listener[key].apply(listener, arguments);
+            };
+        }
+        for (var key in listener) {
+            if (typeof listener[key] === 'function') {
+                wrapped[key] = wrap(key);
+            }
+        }
+        return wrapped;
+    };
+
+    AvplaySession.prototype.open = function (url, listener) {
+        var self = this;
+        self._invalidate();
+        var gen = self._gen;
+        return self._enqueue(function () {
+            self._teardown();
+            log().info(TAG, 'open', { url: log().redactUrl(url), generation: gen });
+            self._call('open', [url]);
+            self._call('setListener', [self._wrapListener(listener || {}, gen)]);
+        });
+    };
+
+    AvplaySession.prototype.prepare = function () {
+        var self = this;
+        return self._enqueue(function () {
+            if (typeof self._api.prepareAsync !== 'function') {
+                self._call('prepare');
+                return undefined;
+            }
+            return new Promise(function (resolve, reject) {
+                var settled = false;
+                var timer = null;
+                function finish(err) {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    self._abortPrepare = null;
+                    window.clearTimeout(timer);
+                    if (err) {
+                        reject(err);
+                        return;
+                    }
+                    self._tracked = 'READY';
+                    resolve();
+                }
+                self._call('prepareAsync', [function () {
+                    finish(null);
+                }, function (e) {
+                    finish(toError(e));
+                }]);
+                if (settled) {
+                    return;
+                }
+                timer = window.setTimeout(function () {
+                    log().warn(TAG, 'prepare timed out', { ms: self._prepareTimeoutMs });
+                    finish(namedError('TimeoutError', 'prepareAsync did not call back'));
+                }, self._prepareTimeoutMs);
+                // close is allowed in every state, so an unfinished prepare must not hold it up.
+                self._abortPrepare = function () {
+                    finish(namedError('AbortError', 'prepare superseded'));
+                };
+            });
+        });
+    };
+
+    AvplaySession.prototype.play = function () {
+        var self = this;
+        return self._enqueue(function () {
+            self._call('play');
+        });
+    };
+
+    AvplaySession.prototype.pause = function () {
+        var self = this;
+        return self._enqueue(function () {
+            self._call('pause');
+        });
+    };
+
+    AvplaySession.prototype.setDisplayRect = function (x, y, width, height) {
+        var self = this;
+        return self._enqueue(function () {
+            self._call('setDisplayRect', [x, y, width, height]);
+        });
+    };
+
+    AvplaySession.prototype.selectTrack = function (type, index) {
+        var self = this;
+        return self._enqueue(function () {
+            self._call('setSelectTrack', [type, index]);
+        });
+    };
+
+    // The native player keeps its own state across suspend, so the tracked state is left alone.
+    AvplaySession.prototype.suspend = function () {
+        var self = this;
+        return self._enqueue(function () {
+            self._call('suspend');
+        });
+    };
+
+    AvplaySession.prototype.restore = function () {
+        var self = this;
+        return self._enqueue(function () {
+            self._call('restore');
+        });
+    };
+
+    AvplaySession.prototype._seekNative = function (ms) {
+        var self = this;
+        return new Promise(function (resolve, reject) {
+            var settled = false;
+            var timer = null;
+            function finish(err) {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                self._abortSeek = null;
+                window.clearTimeout(timer);
+                if (err) {
+                    reject(err);
+                    return;
+                }
+                resolve();
+            }
+            self._call('seekTo', [ms, function () {
+                finish(null);
+            }, function (e) {
+                finish(toError(e));
+            }]);
+            if (settled) {
+                return;
+            }
+            timer = window.setTimeout(function () {
+                log().warn(TAG, 'seek timed out', { ms: self._seekTimeoutMs });
+                finish(namedError('TimeoutError', 'seekTo did not call back'));
+            }, self._seekTimeoutMs);
+            // close is allowed while a seek is unfinished, so teardown must not wait for it;
+            // the native callback that arrives later finds the seek settled and is ignored.
+            self._abortSeek = function () {
+                finish(namedError('AbortError', 'seek superseded'));
+            };
+        });
+    };
+
+    // One pending target at most: a newer seek replaces it, and the replaced callers resolve
+    // when the seek that finally runs settles. open() and close() drop the target.
+    AvplaySession.prototype.seek = function (ms) {
+        var self = this;
+        return new Promise(function (resolve, reject) {
+            var pending = self._pendingSeek;
+            if (pending) {
+                pending.superseded.push({ resolve: pending.resolve, reject: pending.reject });
+                pending.ms = ms;
+                pending.resolve = resolve;
+                pending.reject = reject;
+                return;
+            }
+            pending = { ms: ms, resolve: resolve, reject: reject, superseded: [] };
+            self._pendingSeek = pending;
+            self._enqueue(function () {
+                self._pendingSeek = null;
+                return self._seekNative(pending.ms);
+            }).then(function () {
+                pending.superseded.forEach(function (waiter) {
+                    waiter.resolve();
+                });
+                pending.resolve();
+            }, function (err) {
+                pending.superseded.forEach(function (waiter) {
+                    waiter.resolve();
+                });
+                pending.reject(err);
+            });
+        });
+    };
+
+    AvplaySession.prototype.close = function () {
+        var self = this;
+        self._invalidate();
+        return self._enqueue(function () {
+            if (self._teardown()) {
+                log().info(TAG, 'closed', { generation: self._gen });
+            }
+        }, true);
+    };
+
+    ns.AvplaySession = AvplaySession;
+})(window);

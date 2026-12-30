@@ -24,8 +24,33 @@ const paths = {
     index: {
         src: WEB_DIR + '/index.html',
         dest: 'www/'
+    },
+    plugin: {
+        base: 'src',
+        manifest: 'src/manifest.json',
+        dest: 'www/src/'
     }
 };
+
+// Manifest entries are .js (injected as scripts) or .css (injected as stylesheets); anything else is a typo.
+function readPluginEntries() {
+    const manifestName = path.basename(paths.plugin.manifest);
+    const entries = JSON.parse(fs.readFileSync(paths.plugin.manifest, 'utf8'));
+    if (!Array.isArray(entries)) {
+        throw new Error(`${manifestName}: must be a JSON array of file paths`);
+    }
+    return entries.map(entry => {
+        if (typeof entry !== 'string' || entry.includes('\\') || entry.split(/[\\/]/).indexOf('..') !== -1 ||
+            path.isAbsolute(entry) || path.win32.isAbsolute(entry)) {
+            throw new Error(`${manifestName}: invalid entry ${JSON.stringify(entry)}`);
+        }
+        const ext = path.extname(entry);
+        if (ext !== '.js' && ext !== '.css') {
+            throw new Error(`${manifestName}: unsupported extension in entry ${JSON.stringify(entry)}`);
+        }
+        return entry;
+    });
+}
 
 // Clean the www directory
 function clean() {
@@ -59,6 +84,17 @@ function searchFonts() {
 function copy() {
     return gulp.src(paths.assets.src, { encoding: false })
         .pipe(gulp.dest(paths.assets.dest));
+}
+
+// Copy the hand-written ES5 plugin files listed in src/manifest.json
+function copySrc() {
+    const entries = readPluginEntries();
+
+    // gulp.src rejects an empty glob list.
+    if (!entries.length) return Promise.resolve('skipped');
+
+    return gulp.src(entries.map(entry => paths.plugin.base + '/' + entry), { base: paths.plugin.base })
+        .pipe(gulp.dest(paths.plugin.dest));
 }
 
 // Add required tags to index.html
@@ -113,6 +149,22 @@ function modifyIndex() {
             tizen.setAttribute('defer', '');
             injectTarget.insertBefore(tizen, apploader);
 
+            // inject plugin scripts after tizen.js; manifest order is load order
+            const pluginEntries = readPluginEntries();
+            pluginEntries.filter(entry => path.extname(entry) === '.js').forEach(entry => {
+                const plugin = this.createElement('script');
+                plugin.setAttribute('src', 'src/' + entry);
+                plugin.setAttribute('defer', '');
+                injectTarget.insertBefore(plugin, apploader);
+            });
+
+            pluginEntries.filter(entry => path.extname(entry) === '.css').forEach(entry => {
+                const link = this.createElement('link');
+                link.setAttribute('rel', 'stylesheet');
+                link.setAttribute('href', 'src/' + entry);
+                this.head.appendChild(link);
+            });
+
             return this;
         }))
         .pipe(gulp.dest(paths.index.dest))
@@ -122,13 +174,14 @@ function modifyIndex() {
 const build = gulp.series(
     clean,
     searchFonts,
-    gulp.parallel(copy, modifyIndex)
+    gulp.parallel(copy, copySrc, modifyIndex)
 );
 
 // Export tasks so they can be run individually
 export {
     clean,
     copy,
+    copySrc,
     modifyIndex
 };
 // Export default task

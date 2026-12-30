@@ -1,0 +1,16 @@
+[
+  "core/log.js",
+  "core/time.js",
+  "core/profile.js",
+  "core/settings.js",
+  "core/engine.js",
+  "avplay/session.js",
+  "avplay/display.js",
+  "avplay/avplay.css",
+  "avplay/tracks.js",
+  "avplay/subtitles.js",
+  "avplay/subtitles.css",
+  "avplay/player.js",
+  "ui/clientSettings.js",
+  "ui/clientSettings.css"
+]

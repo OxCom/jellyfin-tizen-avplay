@@ -1,0 +1,19 @@
+/* Sits in the web layer above the AVPlay plane. The 170% base matches jellyfin-web's .videoSubtitles, so the
+   em sizes the user's appearance settings put on the inner element come out the same. */
+.avplay-subtitles {
+    position: fixed;
+    left: 10%;
+    right: 10%;
+    bottom: 8%;
+    z-index: 1;
+    text-align: center;
+    font-size: 170%;
+    line-height: 1.35;
+    pointer-events: none;
+}
+
+.avplay-subtitles-text {
+    display: inline-block;
+    color: #fff;
+    text-shadow: #000 0 0 7px;
+}

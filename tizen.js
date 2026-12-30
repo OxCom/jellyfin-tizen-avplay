@@ -42,7 +42,8 @@
         'screensaver',
         'multiserver',
         'subtitleappearancesettings',
-        'subtitleburnsettings'
+        'subtitleburnsettings',
+        'clientsettings'
     ];
 
     var systeminfo;
@@ -160,7 +161,19 @@
 
         getPlugins: function () {
             postMessage('getPlugins');
+            // src/ scripts load after this file, so the module is looked up on each call.
+            if (window.JellyfinTizen && window.JellyfinTizen.engine
+                && typeof window.JellyfinTizen.engine.pluginNames === 'function') {
+                return window.JellyfinTizen.engine.pluginNames();
+            }
             return [];
+        },
+
+        openClientSettings: function () {
+            postMessage('openClientSettings');
+            if (window.JellyfinTizen && window.JellyfinTizen.clientSettings) {
+                window.JellyfinTizen.clientSettings.open();
+            }
         },
 
         openUrl: function (url, target) {
@@ -187,6 +200,16 @@
         tizen.tvinputdevice.registerKey('MediaTrackNext');
         tizen.tvinputdevice.registerKey('MediaRewind');
         tizen.tvinputdevice.registerKey('MediaFastForward');
+
+        // Key registration above must not depend on the plugin modules.
+        try {
+            var plugin = window.JellyfinTizen;
+            if (plugin && plugin.log && plugin.settings) {
+                plugin.log.setEnabled(plugin.settings.get().debug);
+            }
+        } catch (e) {
+            console.log('Debug log init failed', e);
+        }
     });
 
     function updateKeys() {
