@@ -158,8 +158,22 @@ jobs:
           printf '%s' "$TIZEN_AUTHOR_P12" | base64 -d > "$certs/author.p12"
           # A profile left by an earlier run on a persistent runner makes `add` fail.
           tizen security-profiles remove -n "$TIZEN_CERT_PROFILE" || true
+          # Fail with a clear message when a password secret does not open its
+          # certificate (Samsung certificates may need OpenSSL's legacy provider).
+          check_p12() {
+            openssl pkcs12 -in "$1" -passin "env:$2" -noout 2>/dev/null ||
+              openssl pkcs12 -legacy -in "$1" -passin "env:$2" -noout 2>/dev/null
+          }
+          if ! check_p12 "$certs/author.p12" TIZEN_AUTHOR_PASSWORD; then
+            echo "::error::TIZEN_AUTHOR_PASSWORD does not open TIZEN_AUTHOR_P12 (wrong password, or a trailing newline in the secret)"
+            exit 1
+          fi
           if [ -n "$TIZEN_DISTRIBUTOR_P12" ]; then
             printf '%s' "$TIZEN_DISTRIBUTOR_P12" | base64 -d > "$certs/distributor.p12"
+            if ! check_p12 "$certs/distributor.p12" TIZEN_DISTRIBUTOR_PASSWORD; then
+              echo "::error::TIZEN_DISTRIBUTOR_PASSWORD does not open TIZEN_DISTRIBUTOR_P12 (wrong password, or a trailing newline in the secret)"
+              exit 1
+            fi
             tizen security-profiles add -n "$TIZEN_CERT_PROFILE" \
               -a "$certs/author.p12" -p "$TIZEN_AUTHOR_PASSWORD" \
               -d "$certs/distributor.p12" -dp "$TIZEN_DISTRIBUTOR_PASSWORD"
@@ -167,6 +181,32 @@ jobs:
             tizen security-profiles add -n "$TIZEN_CERT_PROFILE" \
               -a "$certs/author.p12" -p "$TIZEN_AUTHOR_PASSWORD"
           fi
+          # Without a desktop keyring the CLI cannot read back the passwords it
+          # stored, and `tizen package` fails with "Invaild password". Write them
+          # into this runner's profile file instead; cleanup removes the profile.
+          profiles="$(tizen security-profiles list | sed -n "s/^Loaded in '\(.*\)'\.\$/\1/p")"
+          python3 - "$profiles" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          path, name = sys.argv[1], os.environ["TIZEN_CERT_PROFILE"]
+          tree = ET.parse(path)
+          changed = 0
+          for profile in tree.getroot().iter("profile"):
+              if profile.get("name") != name:
+                  continue
+              for item in profile.iter("profileitem"):
+                  if not item.get("key"):
+                      continue
+                  role = item.get("distributor")
+                  old = item.get("password") or ""
+                  shape = "file" if old.endswith(".pwd") else ("empty" if not old else "inline")
+                  print("profile item distributor=%s password=%s" % (role, shape))
+                  env = "TIZEN_AUTHOR_PASSWORD" if role == "0" else "TIZEN_DISTRIBUTOR_PASSWORD"
+                  item.set("password", os.environ[env])
+                  changed += 1
+          if not changed:
+              sys.exit("no certificate entries for profile %r in %s" % (name, path))
+          tree.write(path, encoding="UTF-8", xml_declaration=True)
+          PY
 
       - name: Build and package
         env:
