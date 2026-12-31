@@ -46,6 +46,11 @@ function plain(value) {
     return JSON.parse(JSON.stringify(value));
 }
 
+test('appVersion marks the AVPlay build', () => {
+    const app = boot();
+    assert.equal(app.shell.AppHost.appVersion(), '1.0-avplay');
+});
+
 test('getPlugins lists the AVPlay plugin when webapis.avplay exists', () => {
     const app = boot();
     assert.deepEqual(plain(app.shell.getPlugins()), ['TizenAvplayPlayer']);

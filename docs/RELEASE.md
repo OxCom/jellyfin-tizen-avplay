@@ -13,6 +13,8 @@
 
 Without a tag, run the workflow by hand (Actions, `build`, Run workflow) and enter the version. The release `v<version>` is created at the selected commit. The run fails if that release or tag already exists; a manual run never overwrites one. The `release` job runs for manual dispatch only on the default branch; a dispatch from another branch still builds and signs but publishes nothing. An empty version only builds and uploads the `.wgt` as a workflow artifact.
 
+CI names the file `Jellyfin-<version>-avplay.wgt`; a build without a release version uses `Jellyfin-<config.xml version>-build<run number>-avplay.wgt`. The artifact is the `.wgt` itself, not a zip. The app reports its version as `<version>-avplay` (jellyfin-web About, server Devices); `config.xml` keeps the digits-only version Tizen requires.
+
 A version that is not three dot-separated numbers (`x.y.z`) fails the build, so `v1.2.3-rc1` is rejected. Tizen's numeric limits per part are not confirmed here.
 
 The workflow uses a concurrency group per ref with cancel-in-progress, so a push to the same ref can cancel a manual release run that is still in progress.

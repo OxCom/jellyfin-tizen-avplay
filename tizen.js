@@ -25,7 +25,9 @@
         deviceId: getDeviceId(),
         deviceName: 'Samsung Smart TV',
         appName: 'Jellyfin for Tizen',
-        appVersion: tizen.application.getCurrentApplication().appInfo.version
+        // Tizen versions are digits only; the suffix marks this AVPlay build in
+        // jellyfin-web and in the server's device list.
+        appVersion: tizen.application.getCurrentApplication().appInfo.version + '-avplay'
     };
 
     // List of supported features

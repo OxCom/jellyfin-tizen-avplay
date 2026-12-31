@@ -218,11 +218,21 @@ jobs:
           tizen build-web -e ".*" -e gulpfile.babel.js -e README.md -e "node_modules/*" -e "package*.json" -e "yarn.lock" -e "docs/*" -e "tests/*" -e "scripts/*" -e "src/manifest.json" -e "CLAUDE.md" -e "graphify-out" -e "graphify-out/*" -e ".superpowers/*" -e ".research/*" -e "dist-wgt/*"
           node scripts/set-app-id.mjs .buildResult/config.xml
           tizen package -t wgt -s "$TIZEN_CERT_PROFILE" -o dist-wgt -- .buildResult
+          # Name the file after the version; builds without a release version
+          # carry the run number so two downloads never share a name.
+          version="${TIZEN_APP_VERSION:-$(sed -n 's/.*<widget\b[^>]*\bversion="\([0-9.]*\)".*/\1/p' .buildResult/config.xml)-build$GITHUB_RUN_NUMBER}"
+          set -- dist-wgt/*.wgt
+          if [ "$#" -ne 1 ]; then
+            echo "::error::expected one .wgt in dist-wgt, found $#"
+            exit 1
+          fi
+          mv "$1" "dist-wgt/Jellyfin-$version-avplay.wgt"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # archive: false uploads the .wgt itself; the artifact takes the file's name.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wgt
-          path: dist-wgt/*.wgt
+          path: dist-wgt/Jellyfin-*-avplay.wgt
+          archive: false
           if-no-files-found: error
 
       # `tizen package` prints only "An error has occurred"; the cause is in its
@@ -254,9 +264,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: wgt
+          pattern: Jellyfin-*-avplay.wgt
+          merge-multiple: true
           path: dist-wgt/
       - name: Publish release asset
         env:
