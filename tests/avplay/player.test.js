@@ -96,6 +96,8 @@ async function setup(t, opts) {
     deps.loadingHidden = 0;
     deps.appRouter.showVideoOsd = function () { deps.osdShown++; return Promise.resolve(); };
     deps.loading.hide = function () { deps.loadingHidden++; };
+    deps.loadingShown = 0;
+    deps.loading.show = function () { deps.loadingShown++; };
     deps.appHost = {
         getDeviceProfile() {
             return Promise.resolve(JSON.parse(fs.readFileSync('tests/fixtures/profile-12.4.json', 'utf8')));
@@ -200,6 +202,17 @@ test('prepare failure rejects play and fires no stopped', async (t) => {
     await s.player.stop();
     assert.equal(fired(s, 'stopped').length, 0);
     assert.deepEqual(s.m.illegal, []);
+});
+
+// playbackManager hides its loading indicator only when play() resolves
+// (playbackmanager.js playAfterBitrateDetect), so a rejected startup must hide it.
+test('startup failure hides the loading indicator', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET }));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    await p;
+    assert.equal(s.deps.loadingHidden, 1);
 });
 
 test('startup timeout rejects with TimeoutError', async (t) => {
@@ -625,6 +638,40 @@ test('stop during startup then a new play works and the old settlement triggers 
     assert.deepEqual(s.m.illegal, []);
 });
 
+// playbackManager hides the indicator when the superseded play() resolves, after it has
+// already shown it for the new item.
+test('a fullscreen play that supersedes a startup shows the indicator after the old resolve', async (t) => {
+    const s = await setup(t);
+    const order = [];
+    s.deps.loading.hide = function () { order.push('hide'); };
+    s.deps.loading.show = function () { order.push('show'); };
+    const a = s.player.play({ url: 'http://host/Videos/a/stream', fullscreen: true })
+        .then(function () { s.deps.loading.hide(); });
+    await settle();
+    const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream', fullscreen: true }));
+    await a;
+    t.mock.timers.tick(0);
+    assert.deepEqual(order, ['hide', 'show']);
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await b, { ok: true });
+    assert.deepEqual(order, ['hide', 'show', 'hide']);
+});
+
+test('a superseding play whose startup already ended does not show the indicator', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: 'http://host/Videos/a/stream', fullscreen: true });
+    await settle();
+    const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream', fullscreen: true }));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    await b;
+    t.mock.timers.tick(0);
+    assert.equal(s.deps.loadingShown, 0);
+});
+
 test('second play during startup resolves the old one without close or stopped', async (t) => {
     const s = await setup(t);
     const a = outcome(s.player.play({ url: 'http://host/Videos/a/stream' }));
@@ -774,6 +821,7 @@ test('play without webapis returns a rejected promise', async (t) => {
     assert.equal(threw, false);
     const result = await outcome(p);
     assert.equal(result.ok, false);
+    assert.equal(s.deps.loadingHidden, 1);
     assert.equal(fired(s, 'stopped').length, 0);
     assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
 });
@@ -848,6 +896,24 @@ test('startup failure twice triggers exactly one replay with html5 eligible', as
     t.mock.timers.tick(1);
     assert.equal(plays.length, 1);
     assert.deepEqual(s.m.illegal, []);
+});
+
+// playbackManager's changeStream retry calls play() without loading.show(), and the
+// failed first attempt already hid the indicator.
+test('a fullscreen retry of a failed item shows the loading indicator again', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true });
+    assert.equal(s.deps.loadingShown, 0);
+    await failStartup(s, ITEM, Object.assign({ fullscreen: true }, TRANSCODE));
+    assert.equal(s.deps.loadingShown, 1);
+    assert.equal(s.deps.loadingHidden, 2);
+});
+
+test('a first play does not show the loading indicator itself', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true });
+    await failStartup(s, OTHER, { fullscreen: true });
+    assert.equal(s.deps.loadingShown, 0);
 });
 
 test('fallback off does not replay', async (t) => {

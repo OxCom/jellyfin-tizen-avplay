@@ -17,7 +17,7 @@ The `logs.ps1` filter matches every tag that starts with `AVPlay` plus `[Setting
 Logging is off by default. `warn` and `error` lines are always written. `debug` and `info` lines
 need the `debug` setting.
 
-Turn it on from the Client Settings screen, or with `tvjs`. This command also sets engine `avplay`,
+Turn it on from the Client settings screen (Settings, Playback, "Client settings"), or with `tvjs`. This command also sets engine `avplay`,
 preset `automatic` and fallback on, replacing the stored settings:
 
 ```
@@ -31,7 +31,7 @@ entries. Older entries are dropped.
 
 `window.jellyfinAVPlayDebug` exists only while `debug` is true. Without debug it is `undefined`.
 The global appears or disappears when the player syncs it: at load, player construction, play and stop.
-It does not change the instant debug is toggled in Client Settings.
+It does not change the instant debug is toggled in Client settings.
 Read it as `window.jellyfinAVPlayDebug`, because a bare name throws a ReferenceError when absent.
 
 | Call | Returns |

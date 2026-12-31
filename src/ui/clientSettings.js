@@ -38,8 +38,13 @@
     // mse stays hidden until phase D.
     var HIDDEN_ENGINES = ['mse'];
 
+    // The Playback preferences page of jellyfin-web release-12.z (user/playback/index.html).
+    var PLAYBACK_PAGE_ID = 'languagePreferencesPage';
+    var ENTRY_CLASS = 'tizenPlaybackEngine';
+
     var confirmFn = null;
     var state = null;
+    var entrySummary = null;
 
     function valueLabel(value) {
         return LABELS.values[value] || String(value);
@@ -264,6 +269,7 @@
         if (closing.root.parentNode) {
             closing.root.parentNode.removeChild(closing.root);
         }
+        refreshEntry();
         var target = closing.previous;
         if (!target || typeof target.focus !== 'function' || !target.parentNode) {
             target = window.document.body;
@@ -273,8 +279,60 @@
         }
     }
 
+    function engineSummary() {
+        return rowDefs()[0].text(ns.settings.get());
+    }
+
+    function refreshEntry() {
+        if (entrySummary) {
+            entrySummary.textContent = engineSummary();
+        }
+    }
+
+    function buildEntry() {
+        var section = el('div', 'verticalSection verticalSection-extrabottompadding ' + ENTRY_CLASS);
+        section.appendChild(el('h2', 'sectionTitle', LABELS.title));
+        // Same markup as jellyfin-web's own settings links: a bordered button around a listItem.
+        var button = el('button', 'emby-button listItem-border show-focus tizenPlaybackEngineButton');
+        button.setAttribute('type', 'button');
+        var item = el('div', 'listItem');
+        var body = el('div', 'listItemBody');
+        body.appendChild(el('div', 'listItemBodyText', LABELS.engine));
+        entrySummary = el('div', 'listItemBodyText secondary', engineSummary());
+        body.appendChild(entrySummary);
+        item.appendChild(body);
+        button.appendChild(item);
+        button.addEventListener('click', open);
+        section.appendChild(button);
+        return section;
+    }
+
+    // jellyfin-web has no hook for client rows on its Playback page, so the entry goes in
+    // above the page's settings form whenever that page is shown.
+    function onViewShow(e) {
+        var view = e && e.target;
+        if (!view || view.id !== PLAYBACK_PAGE_ID || typeof view.querySelector !== 'function') {
+            return;
+        }
+        var container = view.querySelector('.settingsContainer');
+        if (!container || !container.parentNode) {
+            return;
+        }
+        // A re-shown view keeps its entry: viewManager restores focus before viewshow.
+        if (view.querySelector('.' + ENTRY_CLASS)) {
+            refreshEntry();
+            return;
+        }
+        container.parentNode.insertBefore(buildEntry(), container);
+    }
+
     function setConfirm(fn) {
         confirmFn = typeof fn === 'function' ? fn : null;
+    }
+
+    // viewshow bubbles from each page (jellyfin-web viewManager), and this script loads first.
+    if (window.document && typeof window.document.addEventListener === 'function') {
+        window.document.addEventListener('viewshow', onViewShow);
     }
 
     ns.clientSettings = {

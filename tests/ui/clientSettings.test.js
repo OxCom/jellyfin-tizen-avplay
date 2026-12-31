@@ -31,7 +31,21 @@ function createFakeDocument() {
                     child.parentNode = null;
                     return child;
                 },
+                listeners: {},
                 setAttribute(k, v) { el.attributes[k] = String(v); },
+                addEventListener(type, fn) { el.listeners[type] = (el.listeners[type] || []).concat(fn); },
+                insertBefore(child, ref) {
+                    const i = el.children.indexOf(ref);
+                    el.children.splice(i < 0 ? el.children.length : i, 0, child);
+                    child.parentNode = el;
+                    return child;
+                },
+                querySelector(sel) {
+                    const cls = sel.charAt(0) === '.' ? sel.slice(1) : null;
+                    return walk(el).filter(function (e) {
+                        return e !== el && cls && (' ' + e.className + ' ').indexOf(' ' + cls + ' ') >= 0;
+                    })[0] || null;
+                },
                 focus() { doc.activeElement = el; }
             };
             return el;
@@ -72,7 +86,24 @@ function setup(opts) {
         const root = document.body.children.filter(function (c) { return c.className.indexOf('tizenClientSettings') >= 0; })[0];
         return root ? walk(root).filter(function (e) { return e.tabIndex === 0; }) : [];
     }
-    return { ns: ns, document: document, prev: prev, press: press, rows: rows };
+    function keyListeners() {
+        return document.listeners.filter(function (l) { return l.type === 'keydown'; });
+    }
+    // The Playback preferences page of jellyfin-web release-12.z (user/playback/index.html).
+    function playbackView(id) {
+        const view = document.createElement('div');
+        view.id = id || 'languagePreferencesPage';
+        const container = document.createElement('div');
+        container.className = 'settingsContainer';
+        view.appendChild(container);
+        return view;
+    }
+    function showView(view) {
+        document.listeners.filter(function (l) { return l.type === 'viewshow'; })
+            .forEach(function (l) { l.fn({ type: 'viewshow', target: view }); });
+    }
+    return { ns: ns, document: document, prev: prev, press: press, rows: rows,
+        keyListeners: keyListeners, playbackView: playbackView, showView: showView };
 }
 
 const DOWN = 40, RIGHT = 39, ENTER = 13, BACK = 10009;
@@ -286,7 +317,7 @@ test('keys are consumed while open and not after close', () => {
     const other = t.press(65);
     assert.equal(other.stopped || other.prevented, false);
     t.ns.clientSettings.close();
-    assert.equal(t.document.listeners.length, 0);
+    assert.equal(t.keyListeners().length, 0);
     const after = t.press(DOWN);
     assert.equal(after.stopped || after.prevented, false);
 });
@@ -294,12 +325,57 @@ test('keys are consumed while open and not after close', () => {
 test('the key listener is registered in the capture phase', () => {
     const t = setup();
     t.ns.clientSettings.open();
-    assert.equal(t.document.listeners[0].capture, true);
+    assert.equal(t.keyListeners()[0].capture, true);
+});
+
+test('the Playback page gets an engine entry above its settings', () => {
+    const t = setup();
+    const view = t.playbackView();
+    t.showView(view);
+    const entry = view.children[0];
+    assert.match(entry.className, /tizenPlaybackEngine/);
+    assert.equal(view.children[1].className, 'settingsContainer');
+    const text = walk(entry).map(function (e) { return e.textContent; }).join('|');
+    assert.match(text, /Playback engine/);
+    assert.match(text, /HTML5/);
+});
+
+test('showing the Playback page again keeps one entry', () => {
+    const t = setup();
+    const view = t.playbackView();
+    t.showView(view);
+    t.showView(view);
+    const entries = view.children.filter(function (c) { return /tizenPlaybackEngine/.test(c.className); });
+    assert.equal(entries.length, 1);
+    // Kept in place: viewManager restores focus before viewshow, so a swap would drop it.
+    const first = entries[0];
+    t.showView(view);
+    assert.equal(view.children[0], first);
+});
+
+test('other pages get no entry', () => {
+    const t = setup();
+    const view = t.playbackView('subtitlePreferencesPage');
+    t.showView(view);
+    assert.equal(view.children.length, 1);
+});
+
+test('the entry opens the settings screen and shows the new engine after close', () => {
+    const t = setup();
+    const view = t.playbackView();
+    t.showView(view);
+    const button = walk(view.children[0]).filter(function (e) { return e.tagName === 'BUTTON'; })[0];
+    button.listeners.click[0]();
+    assert.equal(t.rows().length > 0, true);
+    t.press(RIGHT);
+    t.press(BACK);
+    const text = walk(view.children[0]).map(function (e) { return e.textContent; }).join('|');
+    assert.match(text, /AVPlay/);
 });
 
 test('open twice does not stack screens or listeners', () => {
     const t = setup();
     t.ns.clientSettings.open();
     t.ns.clientSettings.open();
-    assert.equal(t.document.listeners.length, 1);
+    assert.equal(t.keyListeners().length, 1);
 });

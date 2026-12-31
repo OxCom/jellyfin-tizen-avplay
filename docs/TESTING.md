@@ -58,7 +58,9 @@ Answer each one with what the TV does.
 | Does `tizen install -t <device name>` accept the name that `sdb devices` prints? | |
 | Do the `tizen security-profiles` flags `-d` and `-dp` behave as the scripts assume? | |
 | Do the scripts run under Windows PowerShell 5.1? | |
-| Does the Client Settings screen look right with jellyfin-web `.dialog` styling? | |
+| Does the Client settings screen look right with jellyfin-web `.dialog` styling? | |
+| Settings, Playback: does the "Client settings" section show at the top, take remote focus, and open the screen with OK? | |
+| A failed AVPlay start: does the loading spinner go away and the error dialog close with OK/Back? | |
 | Which jellyfin-web layers must be transparent so the video shows? (list the CSS selectors) | |
 | Does the server accept `VideoBitDepth` and `Height` profile conditions? Check the server log or the PlaybackInfo response for a profile error. | |
 | Does the reported position match the picture after resume on a non-HLS transcode (transcoding offset mapping)? | |

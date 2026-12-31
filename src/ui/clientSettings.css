@@ -42,3 +42,13 @@
     margin-top: 1.5em;
     opacity: 0.7;
 }
+
+/* jellyfin-web's settings links set these inline (user/settings/index.tsx); .emby-button
+   would otherwise make the row an inline, centred, padded button. */
+.tizenPlaybackEngineButton {
+    display: block;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    text-align: left;
+}

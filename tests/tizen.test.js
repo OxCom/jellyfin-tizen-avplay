@@ -66,27 +66,17 @@ test('getPlugins is empty when the plugin scripts are missing', () => {
     assert.deepEqual(plain(app.shell.getPlugins()), []);
 });
 
-test('clientsettings is advertised, upstream features are kept', () => {
+// The engine settings live on jellyfin-web's Playback page (src/ui/clientSettings.js), so
+// no separate Client Settings menu entry is advertised.
+test('clientsettings is not advertised, upstream features are kept', () => {
     const app = boot();
     const supports = (name) => app.shell.AppHost.supports(name);
-    assert.equal(supports('ClientSettings'), true);
+    assert.equal(!!supports('ClientSettings'), false);
     assert.equal(supports('exit'), true);
     assert.equal(supports('physicalvolumecontrol'), true);
     assert.equal(supports('subtitleburnsettings'), true);
     assert.equal(!!supports('nonsense'), false);
-});
-
-test('openClientSettings opens the settings screen', () => {
-    const app = boot();
-    let opened = 0;
-    app.context.JellyfinTizen.clientSettings.open = () => { opened++; };
-    app.shell.openClientSettings();
-    assert.equal(opened, 1);
-});
-
-test('openClientSettings does not throw when the module is missing', () => {
-    const app = boot({ pluginScripts: false });
-    assert.doesNotThrow(() => app.shell.openClientSettings());
+    assert.equal(app.shell.openClientSettings, undefined);
 });
 
 test('load enables the log when settings.debug is true', () => {

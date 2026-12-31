@@ -293,13 +293,32 @@
             self._subtitleIndex = -1;
         }
         if (!isAvailable()) {
+            if (self._loading) {
+                self._loading.hide();
+            }
             return Promise.reject(namedError('NotSupportedError', 'webapis.avplay is unavailable'));
         }
         var s = getSession();
         var gen = ++token;
+        // playbackManager's transcode retry (changeStream) shows no indicator, and the failed
+        // attempt hid its own; _firstFrame and _failStartup hide this one.
+        if (retry && o.fullscreen && this._loading) {
+            this._loading.show();
+        }
 
         if (current) {
+            var superseded = !!current._startup;
             current._settleStartup();
+            // playbackManager hides its indicator when the superseded play() resolves, after it
+            // showed it for this item; show it again once that handler has run.
+            if (superseded && o.fullscreen && self._loading) {
+                window.setTimeout(function () {
+                    var st = self._startup;
+                    if (st && st.gen === gen && gen === token) {
+                        self._loading.show();
+                    }
+                }, 0);
+            }
         }
         self._clearTimers();
         self._reset(o, gen);
@@ -387,6 +406,11 @@
         this._destroySubtitles();
         getSession().close().then(null, ignore);
         ns.avplayDisplay.deactivate();
+        // playbackManager hides its loading indicator only when play() resolves; HTML5's
+        // play() resolves and reports errors later, so without this the spinner stays.
+        if (this._loading) {
+            this._loading.hide();
+        }
         st.reject(failure);
     };
 

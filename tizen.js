@@ -44,8 +44,7 @@
         'screensaver',
         'multiserver',
         'subtitleappearancesettings',
-        'subtitleburnsettings',
-        'clientsettings'
+        'subtitleburnsettings'
     ];
 
     var systeminfo;
@@ -169,13 +168,6 @@
                 return window.JellyfinTizen.engine.pluginNames();
             }
             return [];
-        },
-
-        openClientSettings: function () {
-            postMessage('openClientSettings');
-            if (window.JellyfinTizen && window.JellyfinTizen.clientSettings) {
-                window.JellyfinTizen.clientSettings.open();
-            }
         },
 
         openUrl: function (url, target) {

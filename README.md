@@ -125,7 +125,7 @@ tizen package -t wgt -o . -- .buildResult
 
 ## Fork: AVPlay build
 
-This fork adds a Samsung AVPlay video player plugin (`src/`) that jellyfin-web loads through `NativeShell.getPlugins()`. It targets Tizen 2.3.0 and later (tested only on 2.3). A "Client Settings" entry appears in the jellyfin-web user settings; playback stays on HTML5 until you change the engine there. The upstream sections above still apply; the scripts below wrap them for a Windows machine with Tizen Studio.
+This fork adds a Samsung AVPlay video player plugin (`src/`) that jellyfin-web loads through `NativeShell.getPlugins()`. It targets Tizen 2.3.0 and later (tested only on 2.3). The engine setting is on the jellyfin-web Playback page (user menu, Settings, Playback, "Client settings" section at the top); playback stays on HTML5 until you change the engine there. The upstream sections above still apply; the scripts below wrap them for a Windows machine with Tizen Studio.
 
 ### Install a release
 
