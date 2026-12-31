@@ -12,13 +12,14 @@
         return window.document.documentElement;
     }
 
-    // Samsung samples put an <object type="application/avplayer"> in the page; whether this
-    // firmware needs one is an open device question, so it is an opt-in toggle, off by default.
+    // Samsung's AVPlay samples put an <object type="application/avplayer"> in the page. Build 7 had
+    // none and showed a white screen on a 2015 TV, so it is on by default until a device test
+    // settles it; '0' turns it off.
     function wantsObject() {
         try {
-            return window.localStorage.getItem(OBJECT_KEY) === '1';
+            return window.localStorage.getItem(OBJECT_KEY) !== '0';
         } catch (e) {
-            return false;
+            return true;
         }
     }
 
@@ -49,6 +50,7 @@
     }
 
     // The caller owns the AVPlay session, so it supplies the call that sets the display rect.
+    // The page stays opaque until reveal: before the first frame there is no picture behind it.
     function activate(setRect) {
         addObject();
         if (typeof setRect === 'function') {
@@ -59,8 +61,13 @@
                 throw e;
             }
         }
-        root().classList.add(ACTIVE_CLASS);
         active = true;
+    }
+
+    function reveal() {
+        if (active) {
+            root().classList.add(ACTIVE_CLASS);
+        }
     }
 
     function deactivate() {
@@ -75,6 +82,7 @@
 
     ns.avplayDisplay = {
         activate: activate,
+        reveal: reveal,
         deactivate: deactivate,
         isActive: isActive
     };

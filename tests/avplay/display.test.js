@@ -33,15 +33,26 @@ function objects(body) {
     return body.children.filter((el) => el.tagName === 'OBJECT');
 }
 
-test('the avplayer object is off by default', () => {
+test('the avplayer object is on by default', () => {
     const storage = createLocalStorage();
     const { display, body } = load('', { localStorage: storage });
     display.activate();
+    assert.equal(objects(body).length, 1);
+    display.deactivate();
     assert.equal(objects(body).length, 0);
+});
+
+test('the toggle set to 0 keeps the avplayer object off', () => {
+    const storage = createLocalStorage();
+    storage.setItem('jellyfin-tizen-avplay-object', '0');
+    const { display, body } = load('', { localStorage: storage });
+    display.activate();
+    assert.equal(objects(body).length, 0);
+    assert.equal(display.isActive(), true);
     display.deactivate();
 });
 
-test('the opt-in toggle adds one full-screen avplayer object as the first body child and deactivate removes it', () => {
+test('the toggle adds one full-screen avplayer object as the first body child and deactivate removes it', () => {
     const storage = createLocalStorage();
     storage.setItem('jellyfin-tizen-avplay-object', '1');
     const { display, body } = load('', { localStorage: storage });
@@ -76,36 +87,51 @@ test('a throwing setRect removes the avplayer object again', () => {
     assert.equal(objects(body).length, 0);
 });
 
-test('unreadable storage keeps the avplayer object off', () => {
+test('unreadable storage keeps the default: the avplayer object is added', () => {
     const storage = { getItem() { throw new Error('denied'); } };
     const { display, body } = load('', { localStorage: storage });
     display.activate();
-    assert.equal(objects(body).length, 0);
+    assert.equal(objects(body).length, 1);
     assert.equal(display.isActive(), true);
 });
 
-test('activate then deactivate restores the initial className', () => {
+test('activate keeps the page opaque; reveal makes it transparent', () => {
     const { display, root } = load('layout-tv theme-dark');
     display.activate();
+    assert.equal(display.isActive(), true);
+    assert.equal(root.className, 'layout-tv theme-dark');
+    display.reveal();
     assert.ok(root.className.split(' ').indexOf('avplay-active') >= 0);
     display.deactivate();
     assert.equal(root.className, 'layout-tv theme-dark');
+});
+
+test('reveal without activate does nothing', () => {
+    const { display, root } = load('x');
+    display.reveal();
+    assert.equal(root.className, 'x');
+    display.activate();
+    display.deactivate();
+    display.reveal();
+    assert.equal(root.className, 'x');
 });
 
 test('deactivate twice does not throw and is a no-op when inactive', () => {
     const { display, root } = load('x');
     display.deactivate();
     display.activate();
+    display.reveal();
     display.deactivate();
     display.deactivate();
     assert.equal(root.className, 'x');
     assert.equal(display.isActive(), false);
 });
 
-test('activate twice adds the class once', () => {
+test('reveal twice adds the class once', () => {
     const { display, root } = load('');
     display.activate();
-    display.activate();
+    display.reveal();
+    display.reveal();
     assert.equal(root.className, 'avplay-active');
     assert.equal(display.isActive(), true);
 });
@@ -117,7 +143,7 @@ test('activate passes the full-screen rect to the setRect callback', () => {
     assert.equal(JSON.stringify(calls), '[[0,0,1920,1080]]');
 });
 
-test('activate without a callback sets the class', () => {
+test('activate without a callback marks the display active', () => {
     const { display } = load('');
     display.activate();
     assert.equal(display.isActive(), true);

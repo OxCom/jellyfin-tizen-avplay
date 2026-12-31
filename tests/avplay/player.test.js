@@ -62,6 +62,12 @@ function documentWithRoot() {
         Object.defineProperty(el, 'firstChild', { get() { return el.children[0] || null; } });
         return el;
     };
+    // display.js puts the avplayer object first in body.
+    doc.body.insertBefore = function (child) {
+        doc.body.children.unshift(child);
+        child.parentNode = doc.body;
+        return child;
+    };
     doc.hidden = false;
     doc.listeners = [];
     doc.addEventListener = function (type, fn) { doc.listeners.push({ type: type, fn: fn }); };
@@ -174,6 +180,8 @@ test('play resolves after first playtime', async (t) => {
     assert.deepEqual(names(ss.m).slice(-1), ['play']);
     assert.equal(resolved, false);
     assert.equal(fired(ss, 'playing').length, 0);
+    // The page stays opaque until there is a picture to show through it.
+    assert.equal(ss.ctx.document.documentElement.classList.contains('avplay-active'), false);
 
     ss.m.fire('oncurrentplaytime', 40);
     assert.deepEqual(await p, { ok: true });
@@ -602,7 +610,7 @@ test('debug object reports redacted state', async (t) => {
 
 test('display activation failure fails play', async (t) => {
     const s = await setup(t);
-    s.ctx.document.documentElement.classList.add = function () { throw new Error('boom'); };
+    s.ctx.document.body.insertBefore = function () { throw new Error('boom'); };
     const result = await outcome(s.player.play({ url: URL_SECRET }));
     assert.equal(result.ok, false);
     await settle();
@@ -2033,4 +2041,167 @@ test('a transcode never applies the default audio stream itself', async (t) => {
     await settle();
     assert.deepEqual(selectTrackCalls(s.m), []);
     assert.equal(fired(s, 'error').length, 0);
+});
+
+function leaveListeners(s, type) {
+    return s.ctx.document.listeners.filter((l) => l.type === (type || 'viewbeforehide'));
+}
+
+function leavePage(s, type) {
+    leaveListeners(s, type).slice().forEach((l) => l.fn({}));
+}
+
+test('leaving during a resumed startup keeps the resume position for the stop report', async (t) => {
+    const s = await setup(t);
+    recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM, playerStartPositionTicks: START_TICKS }));
+    await settle();
+    leavePage(s);
+    await p;
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(s.player.currentTime(), 5000);
+});
+
+test('leaving during startup hides the loading indicator', async (t) => {
+    const s = await setup(t);
+    recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM }));
+    await settle();
+    const before = s.deps.loadingHidden;
+    leavePage(s);
+    await p;
+    assert.equal(s.deps.loadingHidden, before + 1);
+});
+
+test('a new view shown during startup counts as leaving, for React pages that fire no viewbeforehide', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    leavePage(s, 'viewshow');
+    assert.deepEqual(await p, { ok: true });
+    t.mock.timers.tick(0);
+    await settle();
+    assert.deepEqual(stops, [s.player]);
+    assert.equal(leaveListeners(s, 'viewshow').length, 0);
+});
+
+function recordStops(s) {
+    const stops = [];
+    s.deps.playbackManager.stop = function (player) { stops.push(player); return player.stop(); };
+    return stops;
+}
+
+test('leaving the page during startup closes AVPlay, resolves play, then stops through playbackManager', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM }));
+    await settle();
+    assert.equal(leaveListeners(s).length, 1);
+    leavePage(s);
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(leaveListeners(s).length, 0);
+    // playbackManager finishes its start handling first, so its stop report follows the start.
+    assert.equal(stops.length, 0);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.deepEqual(stops, [s.player]);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(fired(s, 'playing').length, 0);
+    // The stop finds the session already closed and starts nothing native.
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(count(s.m, 'play'), 0);
+    assert.equal(s.deps.osdShown, 0);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+    s.m.fire('oncurrentplaytime', 40);
+    assert.equal(fired(s, 'playing').length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a stop between the leave and the delayed stop fires stopped once', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    leavePage(s);
+    leavePage(s);
+    await p;
+    await s.player.stop();
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(stops.length, 0);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a late prepare success after the leave starts nothing', async (t) => {
+    const s = await setup(t);
+    recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM, playerStartPositionTicks: START_TICKS }));
+    await settle();
+    leavePage(s);
+    s.m.resolvePrepare();
+    await p;
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'play'), 0);
+    assert.deepEqual(seekTargets(s.m), []);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a stopped playback leaves no page-leave listener', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s, { item: ITEM });
+    await s.player.stop();
+    assert.equal(leaveListeners(s).length, 0);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    await s.player.stop();
+    await p;
+    assert.equal(leaveListeners(s).length, 0);
+});
+
+test('the first frame removes the page-leave listener before the OSD opens', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    let listenersAtOsd = -1;
+    s.deps.appRouter.showVideoOsd = function () {
+        listenersAtOsd = leaveListeners(s).length;
+        return Promise.resolve();
+    };
+    await startPlayback(s, { fullscreen: true, item: ITEM });
+    assert.equal(listenersAtOsd, 0);
+    leavePage(s);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(stops.length, 0);
+    assert.equal(fired(s, 'stopped').length, 0);
+});
+
+test('a failed startup removes the page-leave listener', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    await p;
+    assert.equal(leaveListeners(s).length, 0);
+});
+
+test('a play started before the delayed stop runs keeps playing', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    leavePage(s);
+    await p;
+    s.player.play({ url: URL_SECRET, item: OTHER }).then(null, () => {});
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(stops.length, 0);
+    assert.equal(leaveListeners(s).length, 1);
 });

@@ -51,7 +51,8 @@ Answer each one with what the TV does.
 | Question | Answer |
 |---|---|
 | Is the AVPlay picture visible behind the Jellyfin OSD? | |
-| Is an `<object type="application/avplayer">` element needed for the picture? Test once without it, then turn it on with `tvjs "localStorage.setItem('jellyfin-tizen-avplay-object','1'); location.reload()"` and compare. `localStorage.removeItem('jellyfin-tizen-avplay-object')` turns it off. | |
+| Is an `<object type="application/avplayer">` element needed for the picture? It is on by default. Turn it off with `tvjs "localStorage.setItem('jellyfin-tizen-avplay-object','0'); location.reload()"` and compare. `localStorage.removeItem('jellyfin-tizen-avplay-object')` turns it back on. | Without it (build 7): white screen after Play on UE48JU6050. |
+| While AVPlay starts, does the page you started from stay visible with the spinner, and does Back stop the start and leave no player behind? Try from an item page and from search. After Back on a resumed item, is the resume point unchanged? | |
 | Does `seekTo` answer in READY before `play` (resume position)? | |
 | Does AVPlay call back for `seekTo` issued in IDLE (before prepare)? | |
 | What happens on `stop` or `close` during `prepareAsync`? | |

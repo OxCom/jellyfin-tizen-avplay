@@ -40,8 +40,9 @@
 ## Not yet verified on a device
 
 - **Whether an `<object type="application/avplayer">` element is needed** for the picture. The
-  plugin creates one only when the `jellyfin-tizen-avplay-object` toggle is set. See the open
-  device questions in [TESTING.md](TESTING.md).
+  plugin creates one by default, because without it a 2015 TV showed a white screen where the
+  video should be. Setting the `jellyfin-tizen-avplay-object` toggle to `'0'` turns it off. See
+  the open device questions in [TESTING.md](TESTING.md).
 - **Newer firmware.** `capabilities()` reports whether `getSubState` and `getVideoSize` exist, but
   no code path uses them yet. `onerrormsg` and a UHD display path are not implemented, and the
   display is fixed at 1920x1080. The Legacy, Compatibility and Modern presets all exist as

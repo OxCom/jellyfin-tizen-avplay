@@ -171,6 +171,7 @@
         // Kept across a restart that keeps the offset, so re-selecting the same track keeps it too.
         this._subtitleIndex = -1;
         this._onVisibility = null;
+        this._onLeave = null;
         this._retries = 0;
         this._lastError = null;
         this._reset({}, 0);
@@ -309,6 +310,7 @@
         if (current) {
             var superseded = !!current._startup;
             current._settleStartup();
+            current._unbindLeave();
             // playbackManager hides its indicator when the superseded play() resolves, after it
             // showed it for this item; show it again once that handler has run.
             if (superseded && o.fullscreen && self._loading) {
@@ -325,6 +327,7 @@
         self._active = true;
         current = self;
         self._bindVisibility();
+        self._bindLeave(gen);
         syncDebug();
         ns.log.info(TAG, 'play', { url: ns.log.redactUrl(o.url), playMethod: o.playMethod, generation: gen });
 
@@ -403,6 +406,7 @@
         token++;
         this._clearTimers();
         this._unbindVisibility();
+        this._unbindLeave();
         this._destroySubtitles();
         getSession().close().then(null, ignore);
         ns.avplayDisplay.deactivate();
@@ -421,6 +425,9 @@
         if (this._loading) {
             this._loading.hide();
         }
+        // showVideoOsd hides the current page, which must not count as the user leaving it.
+        this._unbindLeave();
+        ns.avplayDisplay.reveal();
         if (!this._playingFired) {
             this._playingFired = true;
             this._trigger('playing');
@@ -661,6 +668,7 @@
         this._clearTimers();
         this._settleStartup();
         this._unbindVisibility();
+        this._unbindLeave();
         this._destroySubtitles();
         var closed = getSession().close();
         ns.avplayDisplay.deactivate();
@@ -1145,6 +1153,72 @@
         if (doc && this._onVisibility && typeof doc.removeEventListener === 'function') {
             doc.removeEventListener('visibilitychange', this._onVisibility);
         }
+    };
+
+    // Until the first frame the page the user started from stays on screen, so Back leaves it
+    // while AVPlay is still starting. jellyfin-web's video page stops playback on viewbeforehide
+    // (playback/video/index.js:1591); this does the same for the startup phase.
+    AvplayPlayer.prototype._bindLeave = function (gen) {
+        var self = this;
+        var doc = window.document;
+        self._unbindLeave();
+        if (!doc || typeof doc.addEventListener !== 'function') {
+            return;
+        }
+        self._onLeave = function () {
+            self._leftDuringStartup(gen);
+        };
+        // A React page hides through viewManager.hideView, which leaves no current view, so
+        // leaving it fires no viewbeforehide; the next view's viewshow still does.
+        doc.addEventListener('viewbeforehide', self._onLeave);
+        doc.addEventListener('viewshow', self._onLeave);
+    };
+
+    AvplayPlayer.prototype._unbindLeave = function () {
+        var doc = window.document;
+        if (doc && this._onLeave && typeof doc.removeEventListener === 'function') {
+            doc.removeEventListener('viewbeforehide', this._onLeave);
+            doc.removeEventListener('viewshow', this._onLeave);
+        }
+        this._onLeave = null;
+    };
+
+    // A rejected play() makes playbackManager retry with a transcode, and a stop before play()
+    // resolves lets its start report follow the stop. So the native player closes now, play()
+    // resolves, and playbackManager stops the player after its start handling has run.
+    AvplayPlayer.prototype._leftDuringStartup = function (gen) {
+        var self = this;
+        var st = self._startup;
+        if (!st || st.gen !== gen || gen !== token) {
+            return;
+        }
+        ns.log.info(TAG, 'page left during startup', { generation: gen });
+        token++;
+        // No frame has played, so the stop report must carry the start position, not 0.
+        self._seeking = 0;
+        self._lastTime = startSeekMs(self._options);
+        // playbackManager's changeStream retry never hides the indicator this play() showed.
+        if (self._loading) {
+            self._loading.hide();
+        }
+        self._unbindLeave();
+        self._unbindVisibility();
+        self._clearTimers();
+        self._destroySubtitles();
+        getSession().close().then(null, ignore);
+        ns.avplayDisplay.deactivate();
+        self._settleStartup();
+        var pm = self._playbackManager;
+        window.setTimeout(function () {
+            if (self._token !== gen || !self._active) {
+                return;
+            }
+            if (pm && typeof pm.stop === 'function') {
+                pm.stop(self);
+                return;
+            }
+            self.stop();
+        }, 0);
     };
 
     // Before the first frame the state guards would refuse suspend and pause alike.
