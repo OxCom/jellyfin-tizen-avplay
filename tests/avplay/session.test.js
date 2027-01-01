@@ -125,6 +125,43 @@ test('prepare timeout rejects', async (t) => {
     assert.deepEqual(settled, { ok: false, name: 'TimeoutError' });
 });
 
+test('extendPrepare restarts the idle timer, the limit still ends the prepare', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup(null, { prepareTimeoutMs: 1000, prepareLimitMs: 2500 });
+    s.session.extendPrepare();
+    await s.session.open('http://host/a', {});
+    let settled = null;
+    let message = null;
+    s.session.prepare().then(() => { settled = { ok: true }; }, (e) => {
+        settled = { ok: false, name: e.name };
+        message = e.message;
+    });
+    await flush();
+    t.mock.timers.tick(900);
+    s.session.extendPrepare();
+    t.mock.timers.tick(900);
+    s.session.extendPrepare();
+    await flush();
+    assert.equal(settled, null);
+    t.mock.timers.tick(700);
+    await flush();
+    assert.deepEqual(settled, { ok: false, name: 'TimeoutError' });
+    assert.equal(message, 'prepareAsync did not finish in time');
+    s.session.extendPrepare();
+});
+
+test('without extendPrepare the idle timeout ends the prepare', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup(null, { prepareTimeoutMs: 1000, prepareLimitMs: 2500 });
+    await s.session.open('http://host/a', {});
+    let message = null;
+    s.session.prepare().then(null, (e) => { message = e.message; });
+    await flush();
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.equal(message, 'prepareAsync did not call back');
+});
+
 test('close twice calls native close once', async () => {
     const s = setup();
     await openAndPrepare(s);

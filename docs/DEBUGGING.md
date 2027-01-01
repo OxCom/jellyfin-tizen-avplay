@@ -29,6 +29,9 @@ entries. Older entries are dropped.
 
 ## The tvjs interface
 
+`window.JellyfinTizen.diagnostics` is always present: startup timeline, errors, a state snapshot
+and a manual AVPlay probe. See [AVPLAY-TROUBLESHOOTING.md](AVPLAY-TROUBLESHOOTING.md).
+
 `window.jellyfinAVPlayDebug` exists only while `debug` is true. Without debug it is `undefined`.
 The global appears or disappears when the player syncs it: at load, player construction, play and stop.
 It does not change the instant debug is toggled in Client settings.

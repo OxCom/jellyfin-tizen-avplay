@@ -1,5 +1,6 @@
 [
   "core/log.js",
+  "core/diagnostics.js",
   "core/time.js",
   "core/profile.js",
   "core/settings.js",

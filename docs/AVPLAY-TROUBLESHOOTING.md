@@ -1,0 +1,175 @@
+# AVPlay troubleshooting
+
+How an AVPlay start works, how it fails, and how to read the diagnostics on a TV. Logging
+and `tvjs` setup are in [DEBUGGING.md](DEBUGGING.md).
+
+## Startup lifecycle
+
+One Play in jellyfin-web runs these steps. Each step is a line in the diagnostics timeline.
+
+| Step | Who | Timeline event |
+|---|---|---|
+| Device profile, then PlaybackInfo request | playbackManager calls `getDeviceProfile` | `device profile requested` |
+| `play(streamInfo)` with the URL from PlaybackInfo | playbackManager | `opening` |
+| `open(url)`, `setListener`, `setDisplayRect(0,0,1920,1080)` | session queue | (part of `opening`) |
+| `prepareAsync` | session | `preparing` |
+| Start seek to the resume point, only when there is one | player | `start seek` |
+| `play()` | session | `play called`, then `waiting for first frame` |
+| First `oncurrentplaytime`, or native time rising on 2 polls | player | `oncurrentplaytime` or `native time advancing without callback`, then `playing` |
+| `play()` promise resolves, spinner hidden, video OSD shown | player, playbackManager | |
+
+The page stays opaque until `playing`. Only then does the page turn transparent so the video
+plane shows (`src/avplay/display.js`, `reveal`).
+
+Native callbacks are not ordered the same on every firmware. `onbufferingstart`,
+`onbufferingprogress` and `onbufferingcomplete` may come during `prepareAsync`, after `play()`,
+or not at all. The player does not depend on them; they only restart the idle timers below.
+
+## Timeouts
+
+| Phase | Idle timeout | Restarted by | Hard limit |
+|---|---|---|---|
+| `prepareAsync` | 20 s | any buffering callback | 60 s |
+| `play()` to first frame | 20 s | any buffering callback | 60 s |
+| `seekTo` | 10 s | nothing | none |
+
+A timeout rejects `play()` with `TimeoutError`. The timeline tells the two apart: `prepare`
+timeouts come before `play called`, first-frame timeouts after it.
+
+Besides `oncurrentplaytime`, the player polls `getState()` and `getCurrentTime()` every 500 ms
+from `play()` on. Playback counts as started when the native time has risen by at least
+100 ms on 2 polls in a row while the state is PLAYING and the device does not report
+buffering. A PLAYING state with a frozen or creeping time never counts. The poll skips while a
+seek is unfinished, while paused, and while the app is hidden.
+
+After the start, the poll drives `timeupdate` when `oncurrentplaytime` has been silent for
+2 polls. For a start found only by polling, a time frozen for 20 s while playing, not paused and
+not buffering raises one `MEDIA_DECODE_ERROR` (`playback time stalled` in `errors()`).
+
+## Retries and fallback
+
+jellyfin-web release-12.z behaves as follows (`src/components/playback/playbackmanager.js`,
+the `player.play` rejection handler in `playAfterBitrateDetect` and `onPlaybackError`). When
+`play()` rejects, it reports playback start (an upstream TODO) and calls `onPlaybackError`
+100 ms later. That retries through `changeStream` with direct play off, until the URL has both
+`AllowVideoStreamCopy=false` and `AllowAudioStreamCopy=false`: up to two retries. When the
+first attempt already re-encoded the video, each retry starts an identical FFmpeg run.
+
+The plugin breaks that loop. A retry of the same item fails at once, with no native open and
+no segment request, when all of these hold:
+- the failed attempt was a `Transcode`;
+- it ended in `TimeoutError`;
+- its URL shows the video was re-encoded, either through `AllowVideoStreamCopy=false` or through
+  a `TranscodeReasons` value containing `Video`.
+
+The timeline then shows `retry skipped`. A transcode that copied the video, and every other
+failure such as a connection error or an unsupported format, still goes through jellyfin-web's
+retry, because turning copy off changes that stream.
+
+When jellyfin-web gives up, it destroys the player. With fallback on, the plugin then replays
+the item once with the HTML5 player (`falling back` in the errors list). With fallback off, it
+does not, and the timeline shows `no fallback`.
+
+## Common AVPlay errors
+
+| Native code | Mapped to | Usual cause |
+|---|---|---|
+| `PLAYER_ERROR_CONNECTION_FAILED` | `NETWORK_ERROR` | Server unreachable, or a URL the TV cannot fetch |
+| `PLAYER_ERROR_INVALID_URI` | `NETWORK_ERROR` | Malformed or relative URL |
+| `PLAYER_ERROR_NOT_SUPPORTED_FILE` | `MEDIA_NOT_SUPPORTED` | Container the firmware cannot open |
+| `PLAYER_ERROR_NOT_SUPPORTED_FORMAT` | `MEDIA_NOT_SUPPORTED` | Codec, profile or level the decoder refuses |
+| any other | `MEDIA_DECODE_ERROR` | |
+| `TimeoutError` (plugin) | | No progress within the budgets above |
+
+## Diagnostics API
+
+`window.JellyfinTizen.diagnostics` always exists, with or without debug. Stream URLs are cut to
+the last path segment and a masked query, so no host, `api_key`, `PlaySessionId` or `DeviceId`.
+Other values pass through the same pattern-based masking as the log (see
+[DEBUGGING.md](DEBUGGING.md), Redaction), so free text from the device, such as `onevent` data,
+could still contain a host name. Memory is bounded: the timeline keeps 200 entries and the
+errors list keeps 30.
+
+| Call | Returns |
+|---|---|
+| `snapshot()` | Engine settings and the active engine, phase, native state and time, position, flags (`prepareCompleted`, `playCalled`, `firstFrame`, `timeAdvancing`), last callback, last error, buffering, retries, display and `<object>` state, redacted stream |
+| `timelineText()` | One line per event, `#<attempt> +<ms>ms <event> <data>` |
+| `timeline()` | The same entries as objects |
+| `errors()` | Failures only: startup failures with the native state at the moment of failure, native errors, failed commands (`<name> failed`), stalls, skipped retries, fallbacks, failed probes |
+| `clear()` | Empties the timeline and errors |
+| `probe({ seconds, url })` | Manual mode, see below |
+
+Copy-paste commands:
+
+```
+tvjs "JSON.stringify(JellyfinTizen.diagnostics.snapshot())"
+tvjs "JellyfinTizen.diagnostics.timelineText()"
+tvjs "JSON.stringify(JellyfinTizen.diagnostics.errors())"
+tvjs "JellyfinTizen.diagnostics.clear()"
+```
+
+## Manual probe mode
+
+`probe()` plays a stream through AVPlay with jellyfin-web left out. It needs `debug` on and
+refuses while a playback runs or another probe runs. It uses the URL of the last playback,
+which stays in memory and is never printed. It plays for `seconds` (default 30, at least 5, at
+most 120) and samples the native state and time once a second. Then it closes AVPlay and
+restores the page, unless a real playback started meanwhile. It does not stop the server
+transcode; the server ends it after its ping timeout. The result has `opened`, `prepared`,
+`prepareMs`, `played`, `firstTimeMs`, `maxTime`, `advanced`, `samples`, `callbacks` and `error`.
+`error` is `NotPreparedInTime` when `prepareAsync` had not finished when the probe ended. Use
+at least 30 seconds, so the 20 s prepare timeout can show.
+
+```
+tvjs "JellyfinTizen.diagnostics.probe({ seconds: 30 }).then(function (r) { window.__probe = r; })"
+tvjs "JSON.stringify(window.__probe)"
+```
+
+Wait for the probe to finish (the `seconds` value) before the second command. Run it right
+after a failed Play, because the server may drop that transcode after about a minute.
+
+How to read the result:
+
+| Result | Meaning |
+|---|---|
+| `opened` false, or `error` is a connection or URI code | The stream URL is unreachable or refused |
+| `prepared` false with `error` `TimeoutError` or `NotPreparedInTime` | The stream arrives too slowly, or the firmware cannot parse it |
+| `prepared` true, `maxTime` rises, picture and sound | AVPlay and the stream work; the problem is in the integration |
+| `prepared` true, `maxTime` rises, sound but no picture | Rendering: try the `<object>` toggle in [TESTING.md](TESTING.md) |
+| `prepared` true, `maxTime` stays 0 | The decoder does not start: codec, level or stream format |
+| `callbacks.oncurrentplaytime` missing but `maxTime` rises | The firmware plays without that callback; polling covers it |
+
+## A spinner that never goes away
+
+1. `tvjs "JSON.stringify(JellyfinTizen.diagnostics.snapshot())"`
+2. Find the case in this list:
+   - `phase` is `preparing` and `nativeState` is `IDLE`: `prepareAsync` has not called back.
+   - `phase` is `waiting for first frame`, `nativeState` is `PLAYING` and `timeAdvancing` is false: the decoder is stalled or still buffering. Check `bufferingPercent`.
+   - `phase` is `failed`: read `errors()` to see whether jellyfin-web retried or gave up.
+   - `activePlayer` is not `Samsung AVPlay` and `html5VideoActive` is true: the HTML5 player is playing, not AVPlay.
+3. If the spinner stays after `phase` is `failed`, report it with the timeline. The plugin hides the spinner when a start fails, when a retry is skipped, and when the page is left during startup.
+
+## Buffering or rendering?
+
+During playback, check `nativeTime` in `snapshot()` twice, a few seconds apart.
+- `nativeTime` rises but the screen shows no video: the problem is rendering. Either the
+  video plane is covered, or the `<object>` question in [TESTING.md](TESTING.md) is the cause.
+- `nativeTime` stays the same and `buffering` is true: the stream is not arriving fast enough.
+  Check FFmpeg speed on the server.
+
+## Engine in use
+
+`snapshot().configuredEngine` is the setting, `effectiveEngine` is the engine the plugin hands
+playback to, and `activePlayer` is what playbackManager reports as playing. When AVPlay is
+unavailable, `effectiveEngine` is `html5` even if the setting is `avplay`.
+
+## Test on a Tizen 2.3 TV
+
+1. Install the new build, turn on debug in Settings, Playback, Client settings, and set the
+   engine to AVPlay.
+2. `tvjs "JellyfinTizen.diagnostics.clear()"`, then press Play once on a title that needs a
+   transcode, such as HEVC 10-bit.
+3. Within a minute, run `tvjs "JellyfinTizen.diagnostics.timelineText()"`. The startup should
+   reach `playing`, and the server dashboard should show one transcode.
+4. If the startup fails instead, collect `snapshot()`, `timelineText()` and `errors()`, then run
+   the probe right away. Report all four outputs.

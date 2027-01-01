@@ -52,6 +52,7 @@ Answer each one with what the TV does.
 |---|---|
 | Is the AVPlay picture visible behind the Jellyfin OSD? | |
 | Is an `<object type="application/avplayer">` element needed for the picture? It is on by default. Turn it off with `tvjs "localStorage.setItem('jellyfin-tizen-avplay-object','0'); location.reload()"` and compare. `localStorage.removeItem('jellyfin-tizen-avplay-object')` turns it back on. | Without it (build 7): white screen after Play on UE48JU6050. |
+| One Play on an HEVC 10-bit title (for example Cars): does `JellyfinTizen.diagnostics.timelineText()` reach `playing`, by `oncurrentplaytime` or by `native time advancing without callback`? How many FFmpeg runs does the server log show? | Build 8: no start, three FFmpeg runs about 23 s apart. |
 | While AVPlay starts, does the page you started from stay visible with the spinner, and does Back stop the start and leave no player behind? Try from an item page and from search. After Back on a resumed item, is the resume point unchanged? | |
 | Does `seekTo` answer in READY before `play` (resume position)? | |
 | Does AVPlay call back for `seekTo` issued in IDLE (before prepare)? | |

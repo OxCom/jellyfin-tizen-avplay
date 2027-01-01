@@ -6,8 +6,21 @@
     var TAG = 'AVPlayer';
     // About the rate of the HTML5 element's timeupdate; playbackManager reports progress on each one.
     var TIMEUPDATE_INTERVAL_MS = 250;
-    // Matches the session's default prepare timeout, so both startup phases get the same budget.
+    // Idle budget after play(), the same as the session's prepare budget. Buffering callbacks
+    // restart it, so a slow but progressing transcode is not cut off; the limit holds regardless.
     var FIRST_FRAME_TIMEOUT_MS = 20000;
+    var FIRST_FRAME_LIMIT_MS = 60000;
+    // Some firmware may play without calling oncurrentplaytime, so native time is also polled.
+    // It counts as playback only after it rose on this many polls in a row.
+    var POLL_INTERVAL_MS = 500;
+    var POLL_RISES = 2;
+    var MIN_RISE_MS = 100;
+    // A start found only by polling is watched: frozen time for this many polls is an error.
+    var STALL_POLLS = 40;
+    // With no oncurrentplaytime for this many polls, the poll drives timeupdate instead.
+    var SILENT_POLLS = 2;
+    var PROBE_DEFAULT_S = 30;
+    var PROBE_MAX_S = 120;
     var FALLBACK_TOAST = 'Samsung AVPlay failed, switching to HTML5 player';
     // getCurrentTime and getDuration are only meaningful once the stream is prepared.
     var TIME_STATES = ['READY', 'PLAYING', 'PAUSED'];
@@ -36,6 +49,16 @@
     var token = 0;
     var current = null;
     var debugApi = null;
+    // Kept for the manual probe only; never logged or returned unredacted.
+    var lastUrl = null;
+    var probing = false;
+    var fallbacks = 0;
+
+    var NO_DIAG = { begin: ignore, mark: ignore, error: ignore };
+
+    function diag() {
+        return ns.diagnostics || NO_DIAG;
+    }
 
     function isAvailable() {
         return typeof webapis !== 'undefined' && !!webapis.avplay;
@@ -92,6 +115,13 @@
     }
 
     function ignore() {}
+
+    // playbackManager's retry turns stream copy off. That changes nothing when the video was
+    // already re-encoded: the URL says copy is off, or the server gave a video transcode reason.
+    function videoReencoded(url) {
+        var u = String(url || '').toLowerCase();
+        return u.indexOf('allowvideostreamcopy=false') !== -1 || /transcodereasons=[^&]*video/.test(u);
+    }
 
     function userAgent() {
         return window.navigator ? window.navigator.userAgent : '';
@@ -161,6 +191,7 @@
         this._volume = 100;
         this._muted = false;
         this._timeGate = null;
+        this._pollTimer = null;
         this._fallback = null;
         this._profile = null;
         this._preset = null;
@@ -212,7 +243,22 @@
         this._suspendJob = null;
         this._resumeOnShow = false;
         this._subtitleChosen = false;
+        this._phase = 'idle';
+        this._prepared = false;
+        this._timeAdvancing = false;
+        this._lastCallback = null;
+        this._bufferPercent = null;
+        this._pollLast = null;
+        this._pollRises = 0;
+        this._pollStalls = 0;
+        this._silentPolls = 0;
+        this._startedByPoll = false;
         this._destroySubtitles();
+    };
+
+    AvplayPlayer.prototype._setPhase = function (phase, data) {
+        this._phase = phase;
+        diag().mark(phase, data);
     };
 
     // HTML5 never rejects play() when it is interrupted, and playbackmanager.js:2770-2784 treats
@@ -224,6 +270,7 @@
         }
         this._startup = null;
         window.clearTimeout(st.timer);
+        window.clearTimeout(st.limit);
         st.resolve();
     };
 
@@ -249,6 +296,8 @@
     AvplayPlayer.prototype._clearTimers = function () {
         window.clearTimeout(this._timeGate);
         this._timeGate = null;
+        window.clearTimeout(this._pollTimer);
+        this._pollTimer = null;
     };
 
     // playbackManager calls this unbound (playbackmanager.js maps players through it).
@@ -266,6 +315,9 @@
         if (!host || typeof host.getDeviceProfile !== 'function') {
             return Promise.reject(new Error('appHost.getDeviceProfile is unavailable'));
         }
+        // playbackManager asks for the profile right before each PlaybackInfo request.
+        var during = current && current._active;
+        diag()[during ? 'mark' : 'begin']('device profile requested', { retry: !!(options && options.isRetry) });
         return Promise.resolve(host.getDeviceProfile(item, options)).then(function (base) {
             var preset = resolvedPreset();
             var profile = ns.profile.apply(base, preset);
@@ -299,6 +351,18 @@
             }
             return Promise.reject(namedError('NotSupportedError', 'webapis.avplay is unavailable'));
         }
+        // playbackManager retries a failed start with stream copy turned off. After a transcode
+        // timed out, that asks the server for the same transcode and waits again (three FFmpeg
+        // runs for one Play on a UE48JU6050), so the retry fails at once and keeps the fallback.
+        if (retry && failed.playMethod === 'Transcode' && failed.kind === 'TimeoutError' && videoReencoded(failed.url)) {
+            self._fallback = failed;
+            ns.log.warn(TAG, 'retry skipped: the same transcode timed out', { retries: self._retries });
+            diag().error('retry skipped', { reason: 'transcode timed out', retries: self._retries });
+            if (self._loading) {
+                self._loading.hide();
+            }
+            return Promise.reject(namedError('TimeoutError', 'the transcode of this item timed out'));
+        }
         var s = getSession();
         var gen = ++token;
         // playbackManager's transcode retry (changeStream) shows no indicator, and the failed
@@ -330,9 +394,21 @@
         self._bindLeave(gen);
         syncDebug();
         ns.log.info(TAG, 'play', { url: ns.log.redactUrl(o.url), playMethod: o.playMethod, generation: gen });
+        lastUrl = o.url || null;
+        self._setPhase('opening', {
+            url: ns.log.redactUrl(o.url),
+            playMethod: o.playMethod,
+            retry: self._retries,
+            generation: gen
+        });
+        function phase(name, data) {
+            if (gen === token) {
+                self._setPhase(name, data);
+            }
+        }
 
         return new Promise(function (resolve, reject) {
-            self._startup = { gen: gen, resolve: resolve, reject: reject, timer: null };
+            self._startup = { gen: gen, resolve: resolve, reject: reject, timer: null, limit: null };
             var rect = null;
             var opened = s.open(o.url, self._listener(gen));
             // Queued after open, so the session's state guard sees IDLE when the rect is set.
@@ -351,14 +427,20 @@
                 return;
             }
             Promise.all([opened, rect]).then(function () {
+                phase('preparing');
                 return s.prepare();
             }).then(function () {
+                if (gen === token) {
+                    self._prepared = true;
+                }
                 var ms = startSeekMs(o);
                 if (ms <= 0) {
                     return undefined;
                 }
+                phase('start seek', { ms: ms });
                 return self._seek(gen, ms);
             }).then(function () {
+                phase('play called');
                 return s.play();
             }).then(function () {
                 self._armFirstFrame(gen);
@@ -375,10 +457,109 @@
             return;
         }
         self._playIssued = true;
+        self._setPhase('waiting for first frame');
+        self._rearmFirstFrame(gen);
+        st.limit = window.setTimeout(function () {
+            ns.log.warn(TAG, 'no playback time after play', { ms: FIRST_FRAME_LIMIT_MS, idle: false });
+            self._failStartup(gen, namedError('TimeoutError', 'playback did not start in time'));
+        }, FIRST_FRAME_LIMIT_MS);
+        self._startPoll(gen);
+    };
+
+    // Called at play() and on every buffering callback until the first frame.
+    AvplayPlayer.prototype._rearmFirstFrame = function (gen) {
+        var self = this;
+        var st = self._startup;
+        if (!st || st.gen !== gen || !self._playIssued) {
+            return;
+        }
+        window.clearTimeout(st.timer);
         st.timer = window.setTimeout(function () {
-            ns.log.warn(TAG, 'no playback time after play', { ms: FIRST_FRAME_TIMEOUT_MS });
-            self._failStartup(gen, namedError('TimeoutError', 'no oncurrentplaytime after play'));
+            ns.log.warn(TAG, 'no playback time after play', { ms: FIRST_FRAME_TIMEOUT_MS, idle: true });
+            self._failStartup(gen, namedError('TimeoutError', 'no playback time after play'));
         }, FIRST_FRAME_TIMEOUT_MS);
+    };
+
+    AvplayPlayer.prototype._startPoll = function (gen) {
+        var self = this;
+        window.clearTimeout(self._pollTimer);
+        self._pollLast = null;
+        self._pollRises = 0;
+        function tick() {
+            self._pollTimer = null;
+            if (gen !== token || !self._active) {
+                return;
+            }
+            self._poll(gen);
+            if (gen === token && self._active) {
+                self._pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS);
+            }
+        }
+        self._pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS);
+    };
+
+    // Only a native time that keeps rising counts; a PLAYING state alone or a single new reading
+    // does not, so a stalled decoder is never reported as playing.
+    AvplayPlayer.prototype._poll = function (gen) {
+        var api = nativeApi();
+        if (!api || typeof api.getCurrentTime !== 'function' || !session || this._seeking || this._suspended) {
+            return;
+        }
+        this._silentPolls++;
+        if (session.state() !== 'PLAYING' || this._paused) {
+            this._pollRises = 0;
+            this._pollStalls = 0;
+            this._timeAdvancing = false;
+            return;
+        }
+        var t;
+        try {
+            t = api.getCurrentTime();
+        } catch (e) {
+            return;
+        }
+        if (typeof t !== 'number' || t < 0) {
+            return;
+        }
+        var prev = this._pollLast;
+        this._pollLast = t;
+        // A creep of a few ms between polls, as a pre-roll might show, is not playback.
+        var rising = prev !== null && t - prev >= MIN_RISE_MS;
+        this._timeAdvancing = rising;
+        if (this._startup) {
+            // While the device reports buffering the time may move without a picture.
+            this._pollRises = rising && !this._buffering ? this._pollRises + 1 : 0;
+            if (this._pollRises >= POLL_RISES) {
+                ns.log.info(TAG, 'first frame detected by polling', { position: t, generation: gen });
+                diag().mark('native time advancing without callback', { position: t });
+                this._lastTime = t;
+                this._startedByPoll = true;
+                this._firstFrame(gen);
+            }
+            return;
+        }
+        if (this._silentPolls >= SILENT_POLLS && rising) {
+            this._lastTime = t;
+            this._timeupdate();
+        }
+        this._watchStall(rising);
+    };
+
+    // A start detected by polling has no callback to report a later stall, so a frozen time
+    // while playing and not buffering raises an error once, as a native error would.
+    AvplayPlayer.prototype._watchStall = function (rising) {
+        if (!this._startedByPoll || this._errorFired) {
+            return;
+        }
+        this._pollStalls = rising || this._buffering ? 0 : this._pollStalls + 1;
+        if (this._pollStalls < STALL_POLLS) {
+            return;
+        }
+        ns.log.warn(TAG, 'playback time stalled', { ms: STALL_POLLS * POLL_INTERVAL_MS });
+        diag().error('playback time stalled', { ms: STALL_POLLS * POLL_INTERVAL_MS, position: this._pollLast });
+        this._lastError = 'MEDIA_DECODE_ERROR';
+        this._errorFired = true;
+        this._trigger('error', [{ type: 'MEDIA_DECODE_ERROR' }]);
     };
 
     AvplayPlayer.prototype._failStartup = function (gen, err) {
@@ -392,15 +573,36 @@
         }
         this._startup = null;
         window.clearTimeout(st.timer);
+        window.clearTimeout(st.limit);
         var failure = startupError(err);
         ns.log.warn(TAG, 'startup failed', { error: failure && failure.name, generation: gen });
         var kind = failure && (failure.type || failure.name);
         this._lastError = kind ? String(kind) : 'UnknownError';
+        // Recorded before close, so the native state at the failure stays readable.
+        this._phase = 'failed';
+        diag().error('startup failed', {
+            error: failure && failure.name,
+            message: failure && failure.message,
+            phase: 'failed',
+            nativeState: session ? session.state() : 'NONE',
+            prepared: this._prepared,
+            playCalled: this._playIssued,
+            lastCallback: this._lastCallback,
+            bufferingPercent: this._bufferPercent,
+            retries: this._retries,
+            generation: gen
+        });
         var item = this._options.item;
         // Not marked failed yet: playbackManager may still retry this item with a transcode here.
         if (item) {
             // Startup never got past the start seek, so this is the last known position.
-            this._fallback = { item: item, ticks: this._options.playerStartPositionTicks || 0 };
+            this._fallback = {
+                item: item,
+                ticks: this._options.playerStartPositionTicks || 0,
+                playMethod: this._options.playMethod,
+                kind: failure && failure.name,
+                url: this._options.url
+            };
         }
         this._active = false;
         token++;
@@ -422,6 +624,8 @@
         var st = this._startup;
         this._startup = null;
         window.clearTimeout(st.timer);
+        window.clearTimeout(st.limit);
+        this._setPhase('playing', { position: this._lastTime });
         if (this._loading) {
             this._loading.hide();
         }
@@ -463,11 +667,32 @@
         function live() {
             return gen === token;
         }
+        // Buffering during startup shows the stream is arriving, so the idle timers restart.
+        function active() {
+            if (!self._startup) {
+                return;
+            }
+            if (self._playIssued) {
+                self._rearmFirstFrame(gen);
+                return;
+            }
+            getSession().extendPrepare();
+        }
+        function seen(name) {
+            self._lastCallback = name;
+            diag().mark(name);
+            active();
+        }
         return {
             oncurrentplaytime: function (ms) {
                 if (!live()) {
                     return;
                 }
+                if (self._lastCallback !== 'oncurrentplaytime' && self._startup) {
+                    diag().mark('oncurrentplaytime', { position: ms });
+                }
+                self._lastCallback = 'oncurrentplaytime';
+                self._silentPolls = 0;
                 if (typeof ms === 'number' && !self._seeking) {
                     self._lastTime = ms;
                 }
@@ -478,18 +703,43 @@
             },
             onbufferingstart: function () {
                 if (live()) {
+                    seen('onbufferingstart');
                     self._buffering = true;
                     self._trigger('waiting');
                 }
             },
+            onbufferingprogress: function (percent) {
+                if (!live()) {
+                    return;
+                }
+                var step = Math.floor(Number(percent) / 25);
+                var before = self._bufferPercent === null ? -1 : Math.floor(self._bufferPercent / 25);
+                self._bufferPercent = Number(percent);
+                self._lastCallback = 'onbufferingprogress';
+                active();
+                // Every quarter, so a slow buffer leaves a trail without one line per percent.
+                if (step !== before) {
+                    diag().mark('buffering progress', { percent: self._bufferPercent });
+                }
+            },
             onbufferingcomplete: function () {
                 if (live()) {
+                    seen('onbufferingcomplete');
+                    self._bufferPercent = 100;
                     self._buffering = false;
                     self._trigger('canplay');
                 }
             },
+            onevent: function (type, data) {
+                if (live()) {
+                    self._lastCallback = 'onevent';
+                    diag().mark('native event', { type: String(type), data: data === undefined ? undefined : String(data) });
+                }
+            },
             onstreamcompleted: function () {
                 if (live()) {
+                    self._lastCallback = 'onstreamcompleted';
+                    diag().mark('onstreamcompleted');
                     self.stop();
                 }
             },
@@ -499,6 +749,8 @@
                 }
                 var type = errorType(code);
                 ns.log.error(TAG, 'native error', { code: String(code), type: type, generation: gen });
+                self._lastCallback = 'onerror';
+                diag().error('native error', { code: String(code), type: type, phase: self._phase });
                 self._lastError = type;
                 if (self._startup) {
                     self._failStartup(gen, codeError(code));
@@ -519,6 +771,7 @@
             return;
         }
         ns.log.warn(TAG, name + ' failed', { error: err && err.name });
+        diag().error(name + ' failed', { error: err && err.name });
     };
 
     // Cue times are absolute, as are the positions playbackManager reports (raw time plus offset).
@@ -688,6 +941,8 @@
         var gen = this._token;
         var closed = this._teardown();
         ns.log.info(TAG, 'stopped', { generation: gen });
+        this._phase = 'stopped';
+        diag().mark('stopped', { position: this._lastTime, generation: gen });
         this._trigger('stopped', [{ src: null }]);
         return closed;
     };
@@ -719,11 +974,14 @@
         // Null with fallback off, so the manual engine choice stays in force (spec 4.2).
         var target = ns.engine.fallbackTarget('avplay', failure.item.Id);
         if (!target) {
+            diag().mark('no fallback', { reason: 'fallback off, used, or no other engine' });
             return;
         }
         // Before the replay, so playbackManager's player pick already skips AVPlay for this item.
         ns.engine.markFailed('avplay', failure.item.Id);
         ns.log.info(TAG, 'falling back', { target: target });
+        fallbacks++;
+        diag().error('falling back', { target: target, reason: this._lastError });
         // playbackManager is still inside its stop handling; replaying now would race it.
         window.setTimeout(function () {
             if (typeof toast === 'function') {
@@ -1193,6 +1451,8 @@
             return;
         }
         ns.log.info(TAG, 'page left during startup', { generation: gen });
+        self._phase = 'left';
+        diag().mark('page left during startup', { generation: gen });
         token++;
         // No frame has played, so the stop report must carry the start position, not 0.
         self._seeking = 0;
@@ -1393,6 +1653,273 @@
         if (window.jellyfinAVPlayDebug === debugApi) {
             delete window.jellyfinAVPlayDebug;
         }
+    }
+
+    // No native call while a seek is unfinished: the reference allows none until it calls back.
+    function nativeTimeNow() {
+        var api = nativeApi();
+        if (!api || typeof api.getCurrentTime !== 'function' || !inTimeState() || (current && current._seeking)) {
+            return null;
+        }
+        try {
+            var t = api.getCurrentTime();
+            return typeof t === 'number' ? t : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function activePlayerName(p) {
+        var pm = p && p._playbackManager;
+        if (!pm || typeof pm.getCurrentPlayer !== 'function') {
+            return UNAVAILABLE;
+        }
+        try {
+            var cp = pm.getCurrentPlayer();
+            return cp ? String(cp.name || cp.id || 'unknown') : 'none';
+        } catch (e) {
+            return UNAVAILABLE;
+        }
+    }
+
+    function query(selector) {
+        var doc = window.document;
+        if (!doc || typeof doc.querySelector !== 'function') {
+            return undefined;
+        }
+        return doc.querySelector(selector);
+    }
+
+    function html5VideoActive() {
+        var v = query('video.htmlvideoplayer');
+        if (v === undefined) {
+            return UNAVAILABLE;
+        }
+        return !!v && !v.paused;
+    }
+
+    function avplayerObject() {
+        var el = query('object[type="application/avplayer"]');
+        if (el === undefined) {
+            return UNAVAILABLE;
+        }
+        return !!el;
+    }
+
+    function snapshot() {
+        var p = current;
+        var settings = ns.settings.get();
+        var out = {
+            configuredEngine: settings.engine,
+            effectiveEngine: ns.engine.selected(),
+            fallbackEnabled: !!settings.fallback,
+            activePlayer: activePlayerName(p),
+            html5VideoActive: html5VideoActive(),
+            preset: resolvedPreset(),
+            avplayAvailable: isAvailable(),
+            nativeState: session ? session.state() : 'NONE',
+            nativeTime: nativeTimeNow(),
+            generation: token,
+            fallbacks: fallbacks,
+            probing: probing,
+            displayActive: ns.avplayDisplay.isActive(),
+            avplayerObject: avplayerObject(),
+            phase: p ? p._phase : 'idle'
+        };
+        if (!p) {
+            return out;
+        }
+        out.active = p._active;
+        out.position = p._lastTime;
+        out.duration = p._active ? p.duration() : null;
+        out.paused = p._paused;
+        out.prepareCompleted = p._prepared;
+        out.playCalled = p._playIssued;
+        out.firstFrame = p._playingFired;
+        out.timeAdvancing = p._timeAdvancing;
+        out.lastCallback = p._lastCallback;
+        out.lastError = p._lastError;
+        out.buffering = p._buffering;
+        out.bufferingPercent = p._bufferPercent;
+        out.retries = p._retries;
+        out.stream = p._options && p._options.url
+            ? { playMethod: p._options.playMethod, url: ns.log.redactUrl(p._options.url) }
+            : null;
+        return out;
+    }
+
+    function probeError(name, message) {
+        return Promise.reject(namedError(name, message));
+    }
+
+    function probeListener(result, elapsed) {
+        function count(name, data) {
+            result.callbacks[name] = (result.callbacks[name] || 0) + 1;
+            if (result.callbacks[name] === 1 || name === 'onerror' || name === 'onevent') {
+                diag().mark('probe ' + name, data);
+            }
+        }
+        return {
+            oncurrentplaytime: function (ms) {
+                count('oncurrentplaytime', { position: ms });
+                if (result.firstTimeMs === null) {
+                    result.firstTimeMs = elapsed();
+                }
+                if (typeof ms === 'number' && ms > result.maxTime) {
+                    result.maxTime = ms;
+                }
+            },
+            onbufferingstart: function () {
+                count('onbufferingstart');
+            },
+            onbufferingprogress: function (percent) {
+                count('onbufferingprogress', { percent: Number(percent) });
+            },
+            onbufferingcomplete: function () {
+                count('onbufferingcomplete');
+            },
+            onstreamcompleted: function () {
+                count('onstreamcompleted');
+            },
+            onevent: function (type, data) {
+                count('onevent', { type: String(type), data: data === undefined ? undefined : String(data) });
+            },
+            onerror: function (code) {
+                count('onerror', { code: String(code) });
+                result.error = result.error || String(code);
+            }
+        };
+    }
+
+    // Plays a stream through AVPlay with no playbackManager involved, to tell a stream or
+    // firmware problem from an integration problem. Debug only, never while a playback runs.
+    // At the end it closes the native player and restores the page, unless a playback started
+    // meanwhile and owns them. It does not stop the server transcode; the server's ping timeout does.
+    function probe(options) {
+        var o = options || {};
+        if (!ns.settings.get().debug) {
+            return probeError('NotAllowedError', 'turn on debug in Client settings first');
+        }
+        if (!isAvailable()) {
+            return probeError('NotSupportedError', 'webapis.avplay is unavailable');
+        }
+        if (probing) {
+            return probeError('InvalidStateError', 'a probe is already running');
+        }
+        if (current && (current._active || current._startup)) {
+            return probeError('InvalidStateError', 'stop playback first');
+        }
+        var url = typeof o.url === 'string' && o.url ? o.url : lastUrl;
+        if (!url) {
+            return probeError('NotFoundError', 'start a playback once, or pass { url: ... }');
+        }
+        var seconds = Math.min(PROBE_MAX_S, Math.max(5, Number(o.seconds) || PROBE_DEFAULT_S));
+        var s = getSession();
+        var gen = ++token;
+        var started = new Date().getTime();
+        var result = {
+            url: ns.log.redactUrl(url),
+            seconds: seconds,
+            opened: false,
+            prepared: false,
+            prepareMs: null,
+            played: false,
+            firstTimeMs: null,
+            maxTime: 0,
+            samples: [],
+            callbacks: {},
+            error: null
+        };
+        function elapsed() {
+            return new Date().getTime() - started;
+        }
+        function owns() {
+            return gen === token;
+        }
+        probing = true;
+        diag().begin('probe started', { url: result.url, seconds: seconds });
+        return new Promise(function (resolve) {
+            var sampler = null;
+            function finish() {
+                window.clearTimeout(sampler);
+                // A real playback that started meanwhile owns the session; leave it alone.
+                if (owns()) {
+                    token++;
+                    s.close().then(null, ignore);
+                    ns.avplayDisplay.deactivate();
+                }
+                probing = false;
+                result.advanced = result.maxTime > 0;
+                if (!result.prepared && !result.error) {
+                    result.error = 'NotPreparedInTime';
+                }
+                diag().mark('probe finished', {
+                    prepared: result.prepared,
+                    played: result.played,
+                    firstTimeMs: result.firstTimeMs,
+                    maxTime: result.maxTime,
+                    error: result.error
+                });
+                resolve(result);
+            }
+            function sample() {
+                sampler = null;
+                if (!owns()) {
+                    finish();
+                    return;
+                }
+                var t = nativeTimeNow();
+                if (typeof t === 'number' && t > result.maxTime) {
+                    result.maxTime = t;
+                }
+                result.samples.push({ ms: elapsed(), state: s.state(), time: t });
+                // One sample a second, so the count is the run time.
+                if (result.samples.length >= seconds) {
+                    finish();
+                    return;
+                }
+                sampler = window.setTimeout(sample, 1000);
+            }
+            var opened;
+            try {
+                opened = s.open(url, probeListener(result, elapsed));
+            } catch (e) {
+                result.error = e && e.name;
+                finish();
+                return;
+            }
+            try {
+                ns.avplayDisplay.activate(function (x, y, w, h) {
+                    var rect = s.setDisplayRect(x, y, w, h);
+                    rect.then(null, ignore);
+                    return rect;
+                });
+                ns.avplayDisplay.reveal();
+            } catch (e) {
+                result.error = 'display: ' + (e && e.name);
+            }
+            opened.then(function () {
+                result.opened = true;
+                return s.prepare();
+            }).then(function () {
+                result.prepared = true;
+                result.prepareMs = elapsed();
+                diag().mark('probe prepared', { ms: result.prepareMs });
+                return s.play();
+            }).then(function () {
+                result.played = true;
+                diag().mark('probe play called');
+            }, function (err) {
+                result.error = result.error || (err && err.name);
+                diag().error('probe failed', { error: err && err.name });
+            });
+            sampler = window.setTimeout(sample, 1000);
+        });
+    }
+
+    if (ns.diagnostics) {
+        ns.diagnostics.setProvider(snapshot);
+        ns.diagnostics.setProbe(probe);
     }
 
     ns.engine.register({ id: 'avplay', isAvailable: isAvailable });

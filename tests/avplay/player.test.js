@@ -6,6 +6,7 @@ import { createAvplayMock, createPluginDeps, createDocumentStub, createLocalStor
 
 const SCRIPTS = [
     'src/core/log.js',
+    'src/core/diagnostics.js',
     'src/core/time.js',
     'src/core/profile.js',
     'src/core/settings.js',
@@ -2204,4 +2205,405 @@ test('a play started before the delayed stop runs keeps playing', async (t) => {
     await settle();
     assert.equal(stops.length, 0);
     assert.equal(leaveListeners(s).length, 1);
+});
+
+// Reaches PLAYING with play() issued and the first-frame timers armed.
+async function reachPlaying(s, options) {
+    const p = outcome(s.player.play(Object.assign({ url: URL_SECRET, item: ITEM }, options || {})));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    assert.equal(count(s.m, 'play'), 1);
+    // Wrapped, so the caller's await does not wait for play() to settle.
+    return [p];
+}
+
+async function pollTo(t, s, ms) {
+    s.m.setCurrentTime(ms);
+    t.mock.timers.tick(500);
+    await settle();
+}
+
+test('PLAYING without oncurrentplaytime starts once native time rises on two polls', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s, { fullscreen: true });
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 400);
+    assert.equal(fired(s, 'playing').length, 0);
+    await pollTo(t, s, 900);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(fired(s, 'playing').length, 1);
+    assert.equal(s.deps.osdShown, 1);
+    assert.equal(s.player.currentTime(), 900);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('PLAYING with stalled native time is not reported as playing and times out', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    s.m.setCurrentTime(1200);
+    t.mock.timers.tick(20000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+    assert.equal(fired(s, 'playing').length, 0);
+});
+
+test('one native time jump followed by a stall does not count as playback', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 500);
+    assert.equal(fired(s, 'playing').length, 0);
+    t.mock.timers.tick(20000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+});
+
+test('buffering after play restarts the idle timer, and the 60 s limit still ends the startup', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    let settled = false;
+    p.then(() => { settled = true; });
+    for (let i = 0; i < 3; i++) {
+        t.mock.timers.tick(15000);
+        s.m.fire('onbufferingprogress', 20 * (i + 1));
+        await settle();
+    }
+    assert.equal(settled, false);
+    t.mock.timers.tick(15000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+});
+
+test('buffering during prepareAsync restarts the prepare idle timer', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    let settled = false;
+    p.then(() => { settled = true; });
+    await settle();
+    t.mock.timers.tick(15000);
+    s.m.fire('onbufferingstart');
+    t.mock.timers.tick(15000);
+    await settle();
+    assert.equal(settled, false);
+    assert.equal(count(s.m, 'close'), 0);
+    t.mock.timers.tick(6000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+});
+
+test('steady buffering cannot hold prepareAsync past the 60 s limit', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    for (let i = 0; i < 4; i++) {
+        t.mock.timers.tick(15000);
+        s.m.fire('onbufferingprogress', 10);
+    }
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+});
+
+test('after the start the poll drives timeupdate when oncurrentplaytime stays silent', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    t.mock.timers.tick(300);
+    const before = fired(s, 'timeupdate').length;
+    await pollTo(t, s, 1000);
+    await pollTo(t, s, 1500);
+    assert.ok(fired(s, 'timeupdate').length > before);
+    assert.equal(s.player.currentTime(), 1500);
+});
+
+const TRANSCODE_URL = 'http://10.0.0.5:8096/videos/abc/main.m3u8?VideoCodec=h264' +
+    '&TranscodeReasons=VideoCodecNotSupported%2CVideoRangeTypeNotSupported&api_key=SECRET&PlaySessionId=PSID';
+const REMUX_URL = 'http://10.0.0.5:8096/videos/abc/main.m3u8?VideoCodec=hevc' +
+    '&TranscodeReasons=ContainerNotSupported&api_key=SECRET&PlaySessionId=PSID';
+
+test('a retry after a transcode timed out fails at once without opening AVPlay, then falls back', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s, { url: TRANSCODE_URL, playMethod: 'Transcode', fullscreen: true });
+    t.mock.timers.tick(20000);
+    assert.deepEqual(await p, { ok: false, name: 'TimeoutError' });
+    const hiddenBefore = s.deps.loadingHidden;
+    const retry = await outcome(s.player.play({
+        url: TRANSCODE_URL + '&AllowVideoStreamCopy=false', item: ITEM, playMethod: 'Transcode', fullscreen: true
+    }));
+    assert.deepEqual(retry, { ok: false, name: 'TimeoutError' });
+    assert.equal(count(s.m, 'open'), 1);
+    assert.equal(s.deps.loadingHidden, hiddenBefore + 1);
+    const again = await outcome(s.player.play({ url: URL_SECRET, item: ITEM, playMethod: 'Transcode', fullscreen: true }));
+    assert.equal(again.ok, false);
+    assert.equal(count(s.m, 'open'), 1);
+    await s.player.destroy();
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(s.deps.playbackManager.plays.length, 1);
+    const errors = s.ctx.JellyfinTizen.diagnostics.errors().map((e) => e.event);
+    assert.ok(errors.indexOf('retry skipped') >= 0);
+});
+
+test('a retry after a timed-out transcode that copied the video still opens AVPlay', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s, { url: REMUX_URL, playMethod: 'Transcode' });
+    t.mock.timers.tick(20000);
+    await p;
+    s.player.play({ url: REMUX_URL + '&AllowVideoStreamCopy=false', item: ITEM, playMethod: 'Transcode' }).then(null, () => {});
+    await settle();
+    assert.equal(count(s.m, 'open'), 2);
+});
+
+test('polling does not count time that moves while the device reports buffering', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    s.m.fire('onbufferingstart');
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 1000);
+    await pollTo(t, s, 1500);
+    assert.equal(fired(s, 'playing').length, 0);
+    s.m.fire('onbufferingcomplete');
+    await pollTo(t, s, 2000);
+    await pollTo(t, s, 2500);
+    assert.deepEqual(await p, { ok: true });
+});
+
+test('polling does not count a creep of a few milliseconds', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    let settled = false;
+    p.then(() => { settled = true; });
+    for (let i = 0; i < 6; i++) {
+        await pollTo(t, s, i * 20);
+    }
+    assert.equal(settled, false);
+    assert.equal(fired(s, 'playing').length, 0);
+});
+
+test('a start found by polling raises one error when the time then freezes for 20 s', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 1000);
+    assert.deepEqual(await p, { ok: true });
+    for (let i = 0; i < 39; i++) {
+        await pollTo(t, s, 1000);
+    }
+    assert.equal(fired(s, 'error').length, 0);
+    await pollTo(t, s, 1000);
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(fired(s, 'error')[0].args[0].type, 'MEDIA_DECODE_ERROR');
+    for (let i = 0; i < 45; i++) {
+        await pollTo(t, s, 1000);
+    }
+    assert.equal(fired(s, 'error').length, 1);
+});
+
+test('a paused playback found by polling is not a stall', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 1000);
+    await p;
+    s.player.pause();
+    await settle();
+    for (let i = 0; i < 50; i++) {
+        await pollTo(t, s, 1000);
+    }
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('with oncurrentplaytime alive the poll adds no timeupdate of its own', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    let before = 0;
+    for (let i = 1; i <= 6; i++) {
+        t.mock.timers.tick(300);
+        before = fired(s, 'timeupdate').length;
+        s.m.setCurrentTime(i * 500);
+        s.m.fire('oncurrentplaytime', i * 500);
+        const afterCallback = fired(s, 'timeupdate').length;
+        t.mock.timers.tick(200);
+        await settle();
+        assert.equal(fired(s, 'timeupdate').length, afterCallback, 'poll fired a timeupdate at step ' + i);
+        assert.ok(afterCallback >= before);
+    }
+});
+
+test('the probe reports a prepare failure and releases the native player', async (t) => {
+    const s = await setup(t, { debug: true });
+    const run = s.ctx.JellyfinTizen.diagnostics.probe({ url: URL_SECRET, seconds: 5 });
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    for (let i = 0; i < 5; i++) {
+        t.mock.timers.tick(1000);
+        await settle();
+    }
+    const result = await run;
+    assert.equal(result.prepared, false);
+    assert.equal(result.error, 'PLAYER_ERROR_NOT_SUPPORTED_FILE');
+    assert.equal(count(s.m, 'close'), 1);
+    const errors = s.ctx.JellyfinTizen.diagnostics.errors().map((e) => e.event);
+    assert.ok(errors.indexOf('probe failed') >= 0);
+    assert.equal(s.ctx.JellyfinTizen.diagnostics.timelineText().indexOf('SECRET'), -1);
+});
+
+test('a probe whose prepare outlasts it reports NotPreparedInTime', async (t) => {
+    const s = await setup(t, { debug: true });
+    const run = s.ctx.JellyfinTizen.diagnostics.probe({ url: URL_SECRET, seconds: 5 });
+    for (let i = 0; i < 5; i++) {
+        await settle();
+        t.mock.timers.tick(1000);
+    }
+    const result = await run;
+    assert.equal(result.prepared, false);
+    assert.equal(result.error, 'NotPreparedInTime');
+});
+
+test('a real play during a probe keeps its session; the probe ends without closing it', async (t) => {
+    const s = await setup(t, { debug: true });
+    const run = s.ctx.JellyfinTizen.diagnostics.probe({ url: URL_SECRET, seconds: 5 });
+    await settle();
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await p, { ok: true });
+    const closes = count(s.m, 'close');
+    t.mock.timers.tick(1000);
+    await settle();
+    await run;
+    assert.equal(count(s.m, 'close'), closes);
+    assert.equal(s.m.api.getState(), 'PLAYING');
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), true);
+});
+
+test('the probe without a URL and without a previous playback is refused; a second probe is refused', async (t) => {
+    const s = await setup(t, { debug: true });
+    const d = s.ctx.JellyfinTizen.diagnostics;
+    assert.deepEqual(await outcome(d.probe()), { ok: false, name: 'NotFoundError' });
+    const first = d.probe({ url: URL_SECRET, seconds: 5 });
+    assert.deepEqual(await outcome(d.probe({ url: URL_SECRET })), { ok: false, name: 'InvalidStateError' });
+    for (let i = 0; i < 5; i++) {
+        await settle();
+        t.mock.timers.tick(1000);
+    }
+    await first;
+});
+
+test('a throwing snapshot provider is reported, not thrown', async (t) => {
+    const s = await setup(t);
+    const d = s.ctx.JellyfinTizen.diagnostics;
+    d.setProvider(function () { const e = new Error('x'); e.name = 'BoomError'; throw e; });
+    assert.equal(d.snapshot().providerError, 'BoomError');
+});
+
+test('a retry after a DirectPlay timeout still opens AVPlay with the new stream', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s, { playMethod: 'DirectPlay' });
+    t.mock.timers.tick(20000);
+    await p;
+    s.player.play({ url: URL_SECRET, item: ITEM, playMethod: 'Transcode' }).then(null, () => {});
+    await settle();
+    assert.equal(count(s.m, 'open'), 2);
+});
+
+test('a retry after a transcode error other than a timeout still opens AVPlay', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM, playMethod: 'Transcode' }));
+    await settle();
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_CONNECTION_FAILED' });
+    await p;
+    s.player.play({ url: URL_SECRET, item: ITEM, playMethod: 'Transcode' }).then(null, () => {});
+    await settle();
+    assert.equal(count(s.m, 'open'), 2);
+});
+
+test('diagnostics keep the failed startup with the native state, redacted', async (t) => {
+    const s = await setup(t);
+    await s.player.getDeviceProfile({});
+    const [p] = await reachPlaying(s, { playMethod: 'Transcode' });
+    s.m.fire('onbufferingstart');
+    t.mock.timers.tick(20000);
+    await p;
+    const d = s.ctx.JellyfinTizen.diagnostics;
+    const snap = d.snapshot();
+    assert.equal(snap.phase, 'failed');
+    assert.equal(snap.prepareCompleted, true);
+    assert.equal(snap.playCalled, true);
+    assert.equal(snap.firstFrame, false);
+    assert.equal(snap.lastError, 'TimeoutError');
+    assert.equal(snap.lastCallback, 'onbufferingstart');
+    assert.equal(snap.configuredEngine, 'avplay');
+    assert.equal(snap.effectiveEngine, 'avplay');
+    assert.equal(snap.stream.playMethod, 'Transcode');
+    const failure = d.errors().filter((e) => e.event === 'startup failed')[0];
+    assert.equal(failure.data.nativeState, 'PLAYING');
+    assert.equal(failure.data.error, 'TimeoutError');
+    const text = d.timelineText();
+    ['device profile', 'opening', 'preparing', 'play called', 'waiting for first frame', 'onbufferingstart', 'startup failed']
+        .forEach((event) => assert.ok(text.indexOf(event) >= 0, event));
+    const all = JSON.stringify([snap, d.timeline(), d.errors()]) + text;
+    assert.equal(all.indexOf('SECRET'), -1);
+    assert.equal(all.indexOf('PSID'), -1);
+    d.clear();
+    assert.equal(d.timeline().length, 0);
+    assert.equal(d.errors().length, 0);
+});
+
+test('the diagnostics timeline is bounded', async (t) => {
+    const s = await setup(t);
+    const d = s.ctx.JellyfinTizen.diagnostics;
+    for (let i = 0; i < 500; i++) {
+        d.mark('x' + i);
+        d.error('e' + i);
+    }
+    assert.equal(d.timeline().length, 200);
+    assert.equal(d.errors().length, 30);
+    assert.equal(d.timeline()[0].event, 'x400');
+    assert.equal(d.errors()[29].event, 'e499');
+});
+
+test('the probe refuses without debug', async (t) => {
+    const s = await setup(t);
+    const d = s.ctx.JellyfinTizen.diagnostics;
+    assert.deepEqual(await outcome(d.probe({ url: URL_SECRET })), { ok: false, name: 'NotAllowedError' });
+    assert.equal(count(s.m, 'open'), 0);
+});
+
+test('the probe refuses while a playback runs', async (t) => {
+    const r = await setup(t, { debug: true });
+    await startPlayback(r);
+    const busy = await outcome(r.ctx.JellyfinTizen.diagnostics.probe());
+    assert.deepEqual(busy, { ok: false, name: 'InvalidStateError' });
+});
+
+test('the probe plays the last stream on its own, then closes AVPlay and restores the page', async (t) => {
+    const s = await setup(t, { debug: true });
+    await startPlayback(s);
+    await s.player.stop();
+    await settle();
+    const opensBefore = count(s.m, 'open');
+    const closesBefore = count(s.m, 'close');
+    const run = s.ctx.JellyfinTizen.diagnostics.probe({ seconds: 5 });
+    await settle();
+    assert.equal(count(s.m, 'open'), opensBefore + 1);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 100);
+    for (let i = 1; i <= 5; i++) {
+        s.m.setCurrentTime(i * 1000);
+        t.mock.timers.tick(1000);
+        await settle();
+    }
+    const result = await run;
+    assert.equal(result.prepared, true);
+    assert.equal(result.played, true);
+    assert.equal(result.maxTime, 5000);
+    assert.equal(result.samples.length, 5);
+    assert.equal(result.callbacks.oncurrentplaytime, 1);
+    assert.equal(count(s.m, 'close'), closesBefore + 1);
+    assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
+    assert.equal(JSON.stringify(result).indexOf('SECRET'), -1);
+    assert.deepEqual(s.m.illegal, []);
 });

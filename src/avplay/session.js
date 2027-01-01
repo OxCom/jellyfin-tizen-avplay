@@ -56,7 +56,11 @@
     function AvplaySession(api, opts) {
         var o = opts || {};
         this._api = api;
+        // Idle budget: extendPrepare() restarts it while the device reports buffering, so a slow
+        // but progressing transcode is not cut off. The limit holds whatever the activity.
         this._prepareTimeoutMs = o.prepareTimeoutMs || 20000;
+        this._prepareLimitMs = o.prepareLimitMs || 60000;
+        this._extendPrepare = null;
         this._seekTimeoutMs = o.seekTimeoutMs || 10000;
         this._gen = 0;
         this._tracked = 'NONE';
@@ -228,19 +232,29 @@
             return new Promise(function (resolve, reject) {
                 var settled = false;
                 var timer = null;
+                var limit = null;
                 function finish(err) {
                     if (settled) {
                         return;
                     }
                     settled = true;
                     self._abortPrepare = null;
+                    self._extendPrepare = null;
                     window.clearTimeout(timer);
+                    window.clearTimeout(limit);
                     if (err) {
                         reject(err);
                         return;
                     }
                     self._tracked = 'READY';
                     resolve();
+                }
+                function arm() {
+                    window.clearTimeout(timer);
+                    timer = window.setTimeout(function () {
+                        log().warn(TAG, 'prepare timed out', { ms: self._prepareTimeoutMs, idle: true });
+                        finish(namedError('TimeoutError', 'prepareAsync did not call back'));
+                    }, self._prepareTimeoutMs);
                 }
                 self._call('prepareAsync', [function () {
                     finish(null);
@@ -250,16 +264,26 @@
                 if (settled) {
                     return;
                 }
-                timer = window.setTimeout(function () {
-                    log().warn(TAG, 'prepare timed out', { ms: self._prepareTimeoutMs });
-                    finish(namedError('TimeoutError', 'prepareAsync did not call back'));
-                }, self._prepareTimeoutMs);
+                arm();
+                limit = window.setTimeout(function () {
+                    log().warn(TAG, 'prepare timed out', { ms: self._prepareLimitMs, idle: false });
+                    finish(namedError('TimeoutError', 'prepareAsync did not finish in time'));
+                }, self._prepareLimitMs);
+                self._extendPrepare = arm;
                 // close is allowed in every state, so an unfinished prepare must not hold it up.
                 self._abortPrepare = function () {
                     finish(namedError('AbortError', 'prepare superseded'));
                 };
             });
         });
+    };
+
+    // Buffering callbacks during prepareAsync show the stream is arriving; each one restarts
+    // the idle timer. A no-op when no prepare is running.
+    AvplaySession.prototype.extendPrepare = function () {
+        if (this._extendPrepare) {
+            this._extendPrepare();
+        }
     };
 
     AvplaySession.prototype.play = function () {
