@@ -490,10 +490,12 @@
         self._invalidate();
         return self._enqueue(function () {
             var aborted = !!self._prepareRunning;
-            if (self._teardown()) {
-                log().info(TAG, 'closed', { generation: self._gen, abortedPrepare: aborted });
-                self._startCooldown(aborted ? OPEN_AFTER_ABORTED_PREPARE_MS : OPEN_AFTER_CLOSE_MS);
+            if (!self._teardown()) {
+                return false;
             }
+            log().info(TAG, 'closed', { generation: self._gen, abortedPrepare: aborted });
+            self._startCooldown(aborted ? OPEN_AFTER_ABORTED_PREPARE_MS : OPEN_AFTER_CLOSE_MS);
+            return true;
         }, true);
     };
 

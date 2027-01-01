@@ -7,6 +7,8 @@
     var OBJECT_KEY = 'jellyfin-tizen-avplay-object';
     var active = false;
     var objectEl = null;
+    // Bumped by every activate, so a release queued by an older deactivate can tell it lost the object.
+    var owner = 0;
 
     var BLOCKER_CLASS = 'avplay-blocker';
     var BLOCKER_Z = '9999990';
@@ -55,6 +57,9 @@
         el.style.top = '0';
         el.style.width = '100%';
         el.style.height = '100%';
+        // The object paints white on a 2015 TV; behind the page and see-through it shows nothing.
+        el.style.zIndex = '-1';
+        el.style.background = 'transparent';
         body.insertBefore(el, body.firstChild);
         objectEl = el;
     }
@@ -72,6 +77,8 @@
     // The caller owns the AVPlay session, so it supplies the call that sets the display rect.
     // The page stays opaque until reveal: before the first frame there is no picture behind it.
     function activate(setRect) {
+        owner++;
+        // An object still waiting for the old close is reused; the new owner keeps it.
         addObject();
         if (typeof setRect === 'function') {
             try {
@@ -241,11 +248,24 @@
         return blocked;
     }
 
-    function deactivate() {
+    // The page turns opaque and input is released at once. With the AVPlay close promise the
+    // object stays until that close settles, so the native player never loses its surface while
+    // it still runs; a play activated meanwhile owns the object and keeps it.
+    function deactivate(closed) {
         unblock();
-        removeObject();
         root().classList.remove(ACTIVE_CLASS);
         active = false;
+        if (!closed || typeof closed.then !== 'function') {
+            removeObject();
+            return;
+        }
+        var mine = owner;
+        function release() {
+            if (mine === owner && !active) {
+                removeObject();
+            }
+        }
+        closed.then(release, release);
     }
 
     function isActive() {

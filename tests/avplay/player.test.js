@@ -131,7 +131,19 @@ async function setup(t, opts) {
     };
     const Player = await ctx.TizenAvplayPlayer();
     const player = new Player(deps);
-    return { m, ctx, deps, player, xhr: xhr.requests };
+    return { m, ctx, deps, player, xhr: xhr.requests, t: t };
+}
+
+// session.js opens 500 ms after a native close, 1500 ms after one that cut off a prepare.
+// Time moves only when the native open is still missing, so other timers stay where they were.
+async function passCloseWait(s, opensBefore) {
+    for (const ms of [500, 1000]) {
+        if (s.m.calls.filter((c) => c[0] === 'open').length > opensBefore) {
+            return;
+        }
+        s.t.mock.timers.tick(ms);
+        await settle();
+    }
 }
 
 function flush() {
@@ -166,8 +178,10 @@ function seekTargets(m) {
 
 // Drives the mock through prepare, the optional start seek and the first frame.
 async function startPlayback(s, options) {
+    const opens = count(s.m, 'open');
     const p = outcome(s.player.play(Object.assign({ url: URL_SECRET, playMethod: 'DirectPlay' }, options || {})));
     await settle();
+    await passCloseWait(s, opens);
     s.m.resolvePrepare();
     await settle();
     if (seekTargets(s.m).length) {
@@ -680,6 +694,8 @@ test('stop during startup then a new play works and the old settlement triggers 
     await s.player.stop();
     const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream' }));
     await settle();
+    // The stop cut off prepare A, so the open of B waits 1500 ms.
+    await passCloseWait(s, 1);
     prepareA[1][0]();
     prepareA[1][1]({ name: 'PLAYER_ERROR_CONNECTION_FAILED' });
     await settle();
@@ -911,10 +927,12 @@ const FALLBACK_TOAST = 'Samsung AVPlay failed, switching to HTML5 player';
 
 // One playbackManager attempt whose play() rejects before the first frame.
 async function failStartup(s, item, extra) {
+    const opens = count(s.m, 'open');
     const p = outcome(s.player.play(Object.assign({
         url: URL_SECRET, playMethod: 'DirectPlay', item: item, playerStartPositionTicks: START_TICKS
     }, extra || {})));
     await settle();
+    await passCloseWait(s, opens);
     s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
     assert.equal((await p).ok, false);
     await settle();
@@ -2403,6 +2421,7 @@ test('a retry after a timed-out transcode that copied the video still opens AVPl
     await p;
     s.player.play({ url: REMUX_URL + '&AllowVideoStreamCopy=false', item: ITEM, playMethod: 'Transcode' }).then(null, () => {});
     await settle();
+    await passCloseWait(s, 1);
     assert.equal(count(s.m, 'open'), 2);
 });
 
@@ -2451,6 +2470,33 @@ test('a start found by polling raises one error when the time then freezes for 2
         await pollTo(t, s, 1000);
     }
     assert.equal(fired(s, 'error').length, 1);
+});
+
+test('a stall found by polling closes AVPlay on the next tick and stops the poll', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 1000);
+    assert.deepEqual(await p, { ok: true });
+    for (let i = 0; i < 40; i++) {
+        await pollTo(t, s, 1000);
+    }
+    assert.equal(fired(s, 'error').length, 1);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(avplayObjects(s).length, 0);
+    assert.equal(s.player._pollTimer, null);
+    let reads = 0;
+    const real = s.m.api.getCurrentTime;
+    s.m.api.getCurrentTime = function () { reads++; return real.apply(this, arguments); };
+    t.mock.timers.tick(5000);
+    await settle();
+    assert.equal(reads, 0);
+    await s.player.destroy();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(s.m.illegal, []);
 });
 
 test('a paused playback found by polling is not a stall', async (t) => {
@@ -2561,6 +2607,7 @@ test('a retry after a DirectPlay timeout still opens AVPlay with the new stream'
     await p;
     s.player.play({ url: URL_SECRET, item: ITEM, playMethod: 'Transcode' }).then(null, () => {});
     await settle();
+    await passCloseWait(s, 1);
     assert.equal(count(s.m, 'open'), 2);
 });
 
@@ -2572,6 +2619,7 @@ test('a retry after a transcode error other than a timeout still opens AVPlay', 
     await p;
     s.player.play({ url: URL_SECRET, item: ITEM, playMethod: 'Transcode' }).then(null, () => {});
     await settle();
+    await passCloseWait(s, 1);
     assert.equal(count(s.m, 'open'), 2);
 });
 
@@ -2643,6 +2691,7 @@ test('the probe plays the last stream on its own, then closes AVPlay and restore
     const closesBefore = count(s.m, 'close');
     const run = s.ctx.JellyfinTizen.diagnostics.probe({ seconds: 5 });
     await settle();
+    await passCloseWait(s, opensBefore);
     assert.equal(count(s.m, 'open'), opensBefore + 1);
     s.m.resolvePrepare();
     await settle();
@@ -2830,6 +2879,138 @@ test('resume after a pause over 30 s restarts a progressive transcode at the sam
     assert.equal(fired(s, 'unpause').length, 1);
     assert.equal(s.player.paused(), false);
     assert.deepEqual(s.m.illegal, []);
+});
+
+function avplayObjects(s) {
+    return s.ctx.document.body.children.filter((el) => el.tagName === 'OBJECT');
+}
+
+// How many avplayer objects the page holds at each native close.
+function objectsAtClose(s) {
+    const seen = [];
+    const real = s.m.api.close;
+    s.m.api.close = function () {
+        seen.push(avplayObjects(s).length);
+        return real.apply(this, arguments);
+    };
+    return seen;
+}
+
+test('a stop during prepare keeps the avplayer object until the native close ran', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    const atClose = objectsAtClose(s);
+    s.player.stop();
+    assert.equal(avplayObjects(s).length, 1);
+    await settle();
+    assert.deepEqual(atClose, [1]);
+    assert.equal(avplayObjects(s).length, 0);
+    await p;
+});
+
+test('a new play keeps its avplayer object when the stopped one is released late', async (t) => {
+    const s = await setup(t);
+    const a = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    s.player.stop();
+    const b = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    await a;
+    assert.equal(avplayObjects(s).length, 1);
+    await passCloseWait(s, 1);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 10);
+    assert.deepEqual(await b, { ok: true });
+    assert.equal(avplayObjects(s).length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a restart closes the old stream at once and removes the avplayer object after that close', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, Object.assign({ fullscreen: true }, PROGRESSIVE));
+    s.m.setCurrentTime(5000);
+    const atClose = objectsAtClose(s);
+    await pauseFor(s, 31000);
+    assert.equal(s.seeks.length, 1);
+    assert.deepEqual(atClose, [1]);
+    assert.equal(s.m.api.getState(), 'NONE');
+    assert.equal(avplayObjects(s).length, 0);
+    assert.equal(revealed(s), false);
+    assert.equal(isBlocked(s), true);
+    // playbackManager's changeStream plays the new stream, which opens on a closed session.
+    const opens = count(s.m, 'open');
+    s.player.play(Object.assign({}, PROGRESSIVE, {
+        fullscreen: true, playerStartPositionTicks: 350000000, transcodingOffsetTicks: 350000000
+    })).then(null, () => {});
+    await settle();
+    await passCloseWait(s, opens);
+    assert.equal(count(s.m, 'open'), opens + 1);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a native error after the first frame closes AVPlay on the next tick and removes the object after it', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    const atClose = objectsAtClose(s);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    assert.equal(fired(s, 'error').length, 1);
+    // Never from inside the native callback.
+    assert.equal(count(s.m, 'close'), 0);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(atClose, [1]);
+    assert.equal(avplayObjects(s).length, 0);
+    assert.equal(s.player._pollTimer, null);
+    const events = s.ctx.JellyfinTizen.diagnostics.timeline().map((e) => e.event);
+    assert.ok(events.indexOf('closed after error') >= 0);
+    await s.player.stop();
+    assert.equal(fired(s, 'stopped').length, 1);
+    await s.player.destroy();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a destroy after the close on error makes no second native close', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    t.mock.timers.tick(0);
+    await settle();
+    assert.deepEqual(await outcome(s.player.destroy()), { ok: true });
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+});
+
+test('a stop inside the error event leaves nothing for the deferred close', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.deps.events.on(s.player, 'error', () => { s.player.stop(); });
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(fired(s, 'stopped').length, 1);
+    const events = s.ctx.JellyfinTizen.diagnostics.timeline().map((e) => e.event);
+    assert.equal(events.indexOf('closed after error'), -1);
+});
+
+test('a failed restart marks no close after error, since the restart already closed AVPlay', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    const closes = count(s.m, 'close');
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), closes);
+    const events = s.ctx.JellyfinTizen.diagnostics.timeline().map((e) => e.event);
+    assert.equal(events.indexOf('closed after error'), -1);
 });
 
 test('resume after a short pause plays natively', async (t) => {
@@ -3591,9 +3772,11 @@ test('stop during the restart gap removes the blocker', async (t) => {
     assert.equal(isUnblocked(s), true);
 });
 
-// The stop path closes AVPlay, clears the 20 s restart timer and keeps the late restart out.
+// The restart already closed AVPlay, so the stop path adds no native close; it clears the
+// 20 s restart timer and keeps the late restart out.
 async function assertRestartGapStopped(s, t, closes) {
-    assert.equal(count(s.m, 'close'), closes + 1);
+    assert.equal(count(s.m, 'close'), closes);
+    assert.equal(s.m.api.getState(), 'NONE');
     assert.equal(fired(s, 'stopped').length, 1);
     const opens = count(s.m, 'open');
     assert.deepEqual(await outcome(s.player.play(Object.assign({}, FS_RESTARTED))), { ok: true });
@@ -3879,6 +4062,7 @@ test('the cancelled retry mark expires after 30 s', async (t) => {
     const opens = count(s.m, 'open');
     s.player.play(RETRY);
     await settle();
+    await passCloseWait(s, opens);
     assert.equal(count(s.m, 'open'), opens + 1);
 });
 

@@ -73,6 +73,34 @@ stays pending: playbackManager's error retry plays the item as the restart, with
 for it. A second early stream end inside the one-minute window raises `NETWORK_ERROR` instead of
 stopping, so playbackManager does not treat the cut as the end of the item.
 
+## Releasing AVPlay
+
+The player closes AVPlay first. It removes the `<object type="application/avplayer">` only after
+that close has finished, while the page turns opaque and input is released at once. A play that
+starts before the old close finished keeps the object.
+
+After `playing`, every error the player raises also closes AVPlay on the next tick. That covers a
+native error, a stall, a failed restart and a refused early stream end. The timeline marks it
+`closed after error`. A later stop or destroy from playbackManager makes no second native close.
+A stream restart closes the old stream at once, so the new stream opens on a closed player.
+
+A teardown calls `stop` and `close` even when `getState()` reads `NONE`. AVPlay can report `NONE`
+while it still holds a stream. Only a session already closed since its last open skips them.
+
+The next `open` waits 0.5 s after a native close. It waits 1.5 s when that close cut off an
+unfinished `prepareAsync`. Both values are device tuning, not yet measured on a TV:
+`OPEN_AFTER_CLOSE_MS` and `OPEN_AFTER_ABORTED_PREPARE_MS` in `src/avplay/session.js`.
+
+After any playback error, and before the next play, check the release on the TV:
+
+```
+tvjs "webapis.avplay.getState()"
+tvjs "document.querySelectorAll('object[type=\"application/avplayer\"]').length"
+```
+
+The first should print `NONE` and the second `0`. Anything else means AVPlay or its object was
+not released, so report it with `timelineText()`.
+
 Native callbacks are not ordered the same on every firmware. `onbufferingstart`,
 `onbufferingprogress` and `onbufferingcomplete` may come during `prepareAsync`, after `play()`,
 or not at all. The player does not depend on them. They restart the idle timers below, and an

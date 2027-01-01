@@ -42,6 +42,67 @@ test('the avplayer object is on by default', () => {
     assert.equal(objects(body).length, 0);
 });
 
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+}
+
+function flushMicro() {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+test('the avplayer object is transparent and stays below the page', () => {
+    const { display, body } = load('', { localStorage: createLocalStorage() });
+    display.activate();
+    const el = objects(body)[0];
+    assert.equal(el.style.zIndex, '-1');
+    assert.equal(el.style.background, 'transparent');
+    display.deactivate();
+});
+
+test('deactivate with a close keeps the object until that close settles, the page part at once', async () => {
+    const { display, body, root } = load('', { localStorage: createLocalStorage() });
+    display.activate();
+    display.reveal();
+    const closed = deferred();
+    display.deactivate(closed.promise);
+    assert.equal(display.isActive(), false);
+    assert.equal(root.classList.contains('avplay-active'), false);
+    assert.equal(objects(body).length, 1);
+    closed.resolve();
+    await flushMicro();
+    assert.equal(objects(body).length, 0);
+});
+
+test('a rejected close still removes the object', async () => {
+    const { display, body } = load('', { localStorage: createLocalStorage() });
+    display.activate();
+    const closed = deferred();
+    display.deactivate(closed.promise);
+    closed.reject(new Error('close failed'));
+    await flushMicro();
+    assert.equal(objects(body).length, 0);
+});
+
+test('a late release of the old object never removes the object of a new play', async () => {
+    const { display, body } = load('', { localStorage: createLocalStorage() });
+    display.activate();
+    const closedA = deferred();
+    display.deactivate(closedA.promise);
+    display.activate();
+    closedA.resolve();
+    await flushMicro();
+    assert.equal(objects(body).length, 1);
+    assert.equal(display.isActive(), true);
+    const closedB = deferred();
+    display.deactivate(closedB.promise);
+    closedB.resolve();
+    await flushMicro();
+    assert.equal(objects(body).length, 0);
+});
+
 test('the toggle set to 0 keeps the avplayer object off', () => {
     const storage = createLocalStorage();
     storage.setItem('jellyfin-tizen-avplay-object', '0');

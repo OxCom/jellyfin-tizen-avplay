@@ -2,6 +2,7 @@
   "core/log.js",
   "core/diagnostics.js",
   "core/images.js",
+  "core/lazyCleanup.js",
   "core/time.js",
   "core/profile.js",
   "core/settings.js",

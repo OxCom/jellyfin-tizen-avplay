@@ -30,6 +30,9 @@
   restart, jellyfin-web first stops the old encoding on the server. A stop pressed in that short
   window can leave jellyfin-web treating the player as current until the next play. This is
   upstream `playbackmanager.js` behaviour.
+- **Trickplay tile sheets are not size-capped.** `src/core/images.js` limits only
+  `/Items/{id}/Images/` requests. Sheets from `/Videos/{id}/Trickplay/...` load at the size the
+  server generated, which can be large while scrubbing.
 
 ## Fallback
 

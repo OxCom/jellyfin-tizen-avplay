@@ -666,6 +666,35 @@
         this._lastError = 'MEDIA_DECODE_ERROR';
         this._errorFired = true;
         this._trigger('error', [{ type: 'MEDIA_DECODE_ERROR' }]);
+        this._closeAfterError();
+    };
+
+    // playbackManager's retry after an error can die without a stop (its changeStream has no
+    // catch), which would keep AVPlay, the object and the poll alive until Back. The player stays
+    // active, so a later stop() or destroy() runs its normal path on the closed session.
+    AvplayPlayer.prototype._closeAfterError = function () {
+        var self = this;
+        var gen = self._token;
+        window.clearTimeout(self._pollTimer);
+        self._pollTimer = null;
+        // Never from inside a native callback.
+        window.setTimeout(function () {
+            if (gen !== token || gen !== self._token || !self._active) {
+                return;
+            }
+            window.clearTimeout(self._pollTimer);
+            self._pollTimer = null;
+            self._captureTime();
+            var closed = getSession().close();
+            // A restart may have closed AVPlay already; only a native close is marked.
+            closed.then(function (didClose) {
+                if (didClose) {
+                    ns.log.info(TAG, 'closed after error', { generation: gen });
+                    diag().mark('closed after error', { generation: gen, position: self._lastTime });
+                }
+            }, ignore);
+            ns.avplayDisplay.deactivate(closed);
+        }, 0);
     };
 
     AvplayPlayer.prototype._failStartup = function (gen, err) {
@@ -716,8 +745,9 @@
         this._unbindVisibility();
         this._unbindLeave();
         this._destroySubtitles();
-        getSession().close().then(null, ignore);
-        ns.avplayDisplay.deactivate();
+        var closed = getSession().close();
+        closed.then(null, ignore);
+        ns.avplayDisplay.deactivate(closed);
         // playbackManager may retry the item after a server round trip; until then input stays
         // blocked and its spinner stays up (it hides it only when play() resolves).
         if (this._fallback && this._options.fullscreen) {
@@ -1051,6 +1081,7 @@
                         self._lastError = 'NETWORK_ERROR';
                         diag().error('stream ended early', { position: self._lastTime });
                         self._trigger('error', [{ type: 'NETWORK_ERROR' }]);
+                        self._closeAfterError();
                     }
                 }
             },
@@ -1077,6 +1108,7 @@
                 }
                 self._errorFired = true;
                 self._trigger('error', [{ type: type }]);
+                self._closeAfterError();
             }
         };
     };
@@ -1277,7 +1309,7 @@
         this._unbindLeave();
         this._destroySubtitles();
         var closed = getSession().close();
-        ns.avplayDisplay.deactivate();
+        ns.avplayDisplay.deactivate(closed);
         syncDebug();
         return closed;
     };
@@ -1416,8 +1448,12 @@
         if (self._loading) {
             self._loading.show();
         }
-        // The old stream closes behind a transparent page, which shows white until the new one plays.
-        ns.avplayDisplay.deactivate();
+        // The old stream is dead or about to be replaced, so it closes now and the next play opens
+        // a closed session. The page turns opaque at once (a transparent one shows white); the
+        // avplayer object goes after the close.
+        var closed = getSession().close();
+        closed.then(null, ignore);
+        ns.avplayDisplay.deactivate(closed);
         // The new stream's _reveal or _restartFailed unblocks.
         if (self._options.fullscreen) {
             self._block();
@@ -1455,6 +1491,7 @@
         }
         this._errorFired = true;
         this._trigger('error', [{ type: 'NETWORK_ERROR' }]);
+        this._closeAfterError();
     };
 
     // A live restart is consumed by any play of its item, since the error retry starts at
@@ -1971,8 +2008,9 @@
         self._unbindVisibility();
         self._clearTimers();
         self._destroySubtitles();
-        getSession().close().then(null, ignore);
-        ns.avplayDisplay.deactivate();
+        var closed = getSession().close();
+        closed.then(null, ignore);
+        ns.avplayDisplay.deactivate(closed);
         self._settleStartup();
         var pm = self._playbackManager;
         window.setTimeout(function () {
@@ -2351,8 +2389,9 @@
                 // A real playback that started meanwhile owns the session; leave it alone.
                 if (owns()) {
                     token++;
-                    s.close().then(null, ignore);
-                    ns.avplayDisplay.deactivate();
+                    var closed = s.close();
+                    closed.then(null, ignore);
+                    ns.avplayDisplay.deactivate(closed);
                 }
                 probing = false;
                 result.advanced = result.maxTime > 0;

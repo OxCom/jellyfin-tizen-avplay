@@ -530,6 +530,8 @@ test('a seek requested after close and reopen runs on the new item, never on the
     assert.deepEqual(await p2, { ok: false, name: 'AbortError' });
     assert.deepEqual(await p1, { ok: false, name: 'AbortError' });
     await closed;
+    // The reopen waits OPEN_AFTER_CLOSE_MS after the native close.
+    t.mock.timers.tick(500);
     await flush();
     s.m.resolvePrepare();
     await prepB;
