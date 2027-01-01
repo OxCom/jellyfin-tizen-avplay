@@ -1,0 +1,21 @@
+{
+  "includeCorsCredentials": false,
+  "multiserver": false,
+  "themes": [
+    {
+      "name": "Dark",
+      "id": "dark",
+      "color": "#202020",
+      "default": true
+    }
+  ],
+  "menuLinks": [],
+  "servers": [],
+  "plugins": [
+    "playAccessValidation/plugin",
+    "htmlVideoPlayer/plugin",
+    "sessionPlayer/plugin",
+    "stillWatching/plugin",
+    "syncPlay/plugin"
+  ]
+}

@@ -27,6 +27,11 @@
         setListener: ANY
     };
 
+    // Device-tuning values, not yet measured on a TV: how long open() waits after the last native
+    // close. A close that cut off an unfinished prepareAsync gets the longer wait.
+    var OPEN_AFTER_CLOSE_MS = 500;
+    var OPEN_AFTER_ABORTED_PREPARE_MS = 1500;
+
     var STATE_AFTER = {
         open: 'IDLE',
         close: 'NONE',
@@ -69,6 +74,11 @@
         this._pendingSeek = null;
         this._abortPrepare = null;
         this._abortSeek = null;
+        // Set while a native prepareAsync has not called back, whatever the JS side decided.
+        this._prepareRunning = null;
+        // The wait after the last native close; open() runs its native open only after it ends.
+        this._cooldown = null;
+        this._abortWait = null;
     }
 
     AvplaySession.prototype.generation = function () {
@@ -154,9 +164,11 @@
 
     // Best effort: a failed stop must not keep the decoder running, so close is always tried
     // and the session always ends usable for the next open.
+    // The native state is not trusted here: AVPlay can read NONE while it still holds a stream
+    // (after suspend or a native error). Only a session closed since its last open skips.
     AvplaySession.prototype._teardown = function () {
-        if (this.state() === 'NONE') {
-            this._tracked = 'NONE';
+        this._prepareRunning = null;
+        if (this._tracked === 'NONE') {
             return false;
         }
         this._tryCall('stop');
@@ -165,8 +177,66 @@
         return true;
     };
 
+    AvplaySession.prototype._startCooldown = function (ms) {
+        var self = this;
+        var cd = { timer: null, release: null };
+        if (self._cooldown) {
+            window.clearTimeout(self._cooldown.timer);
+        }
+        self._cooldown = cd;
+        cd.timer = window.setTimeout(function () {
+            if (self._cooldown === cd) {
+                self._cooldown = null;
+            }
+            if (cd.release) {
+                cd.release();
+            }
+        }, ms);
+    };
+
+    // Runs now when no wait is due. A newer open or close ends the wait with AbortError.
+    AvplaySession.prototype._afterCooldown = function (run) {
+        var self = this;
+        var cd = self._cooldown;
+        if (!cd) {
+            run();
+            return undefined;
+        }
+        log().info(TAG, 'open waits after close');
+        return new Promise(function (resolve, reject) {
+            var finished = false;
+            function done(err) {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                cd.release = null;
+                self._abortWait = null;
+                if (err) {
+                    reject(err);
+                    return;
+                }
+                try {
+                    run();
+                    resolve();
+                } catch (e) {
+                    reject(toError(e));
+                }
+            }
+            cd.release = function () {
+                done(null);
+            };
+            self._abortWait = function () {
+                done(namedError('AbortError', 'open superseded while waiting after close'));
+            };
+        });
+    };
+
     AvplaySession.prototype._invalidate = function () {
         this._gen++;
+        if (this._abortWait) {
+            this._abortWait();
+        }
         if (this._abortPrepare) {
             this._abortPrepare();
         }
@@ -215,10 +285,12 @@
         self._invalidate();
         var gen = self._gen;
         return self._enqueue(function () {
-            self._teardown();
-            log().info(TAG, 'open', { url: log().redactUrl(url), generation: gen });
-            self._call('open', [url]);
-            self._call('setListener', [self._wrapListener(listener || {}, gen)]);
+            return self._afterCooldown(function () {
+                self._teardown();
+                log().info(TAG, 'open', { url: log().redactUrl(url), generation: gen });
+                self._call('open', [url]);
+                self._call('setListener', [self._wrapListener(listener || {}, gen)]);
+            });
         });
     };
 
@@ -256,11 +328,25 @@
                         finish(namedError('TimeoutError', 'prepareAsync did not call back'));
                     }, self._prepareTimeoutMs);
                 }
-                self._call('prepareAsync', [function () {
-                    finish(null);
-                }, function (e) {
-                    finish(toError(e));
-                }]);
+                var running = {};
+                function nativeDone() {
+                    if (self._prepareRunning === running) {
+                        self._prepareRunning = null;
+                    }
+                }
+                self._prepareRunning = running;
+                try {
+                    self._call('prepareAsync', [function () {
+                        nativeDone();
+                        finish(null);
+                    }, function (e) {
+                        nativeDone();
+                        finish(toError(e));
+                    }]);
+                } catch (e) {
+                    nativeDone();
+                    throw e;
+                }
                 if (settled) {
                     return;
                 }
@@ -403,8 +489,10 @@
         var self = this;
         self._invalidate();
         return self._enqueue(function () {
+            var aborted = !!self._prepareRunning;
             if (self._teardown()) {
-                log().info(TAG, 'closed', { generation: self._gen });
+                log().info(TAG, 'closed', { generation: self._gen, abortedPrepare: aborted });
+                self._startCooldown(aborted ? OPEN_AFTER_ABORTED_PREPARE_MS : OPEN_AFTER_CLOSE_MS);
             }
         }, true);
     };

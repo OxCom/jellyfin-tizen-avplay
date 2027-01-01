@@ -43,6 +43,7 @@ The TV must be in developer mode with the PC address allowed.
 | Seeking | +10 s, -10 s, and a 10 min seek |
 | Back to details | no audio afterwards (y/n) |
 | Open/close | 20 times, any hang or leftover audio |
+| Startup blocker | while the spinner shows: page dimmed (y/n), arrows/Enter/Play do nothing (y/n), Back and Stop each stop and close (y/n), holding Back leaves the details page in place (y/n), Exit closes the app (y/n) |
 
 ## Open device questions
 

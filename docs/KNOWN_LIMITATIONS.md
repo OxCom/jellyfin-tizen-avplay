@@ -53,6 +53,22 @@
 - **The debug interface is for `tvjs` only.** `window.jellyfinAVPlayDebug` exists only while
   `debug` is on. See [DEBUGGING.md](DEBUGGING.md).
 
+## TV build differences
+
+- **No SyncPlay.** The build removes `syncPlay/plugin` from `www/config.json`. jellyfin-web's
+  legacy video page adds SyncPlay listeners for every play and never removes them. Each play
+  therefore leaked the previous player page.
+- **Blurhash placeholders are off by default.** On each page change the app sets the per-user
+  setting to off if it has no value yet (`src/ui/tvDefaults.js`). Turn them back on in Display
+  settings; the app never overwrites an existing value.
+- **Image fade-in takes 1 ms** instead of 0.1 s or 0.5 s (`src/ui/tv.css`).
+- **Buttons have no transitions.** Focus, hover and colour changes apply at once. A focused button
+  still zooms.
+- These CSS rules apply only in jellyfin-web's TV layout (`layout-tv` on `<html>`). A saved
+  desktop or mobile layout skips them.
+- If the TV cannot load `www/config.json`, jellyfin-web falls back to its bundled config, which
+  still lists SyncPlay. The build cannot prevent that case.
+
 ## Not yet verified on a device
 
 - **Whether an `<object type="application/avplayer">` element is needed** for the picture. The

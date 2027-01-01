@@ -170,11 +170,45 @@ function modifyIndex() {
         .pipe(gulp.dest(paths.index.dest))
 }
 
+// SyncPlay stays out of the TV build: the legacy video page adds SyncPlay.Manager listeners
+// per page and never removes them, so each play leaks the previous OSD page.
+const SYNCPLAY_PLUGIN = 'syncPlay/plugin';
+
+function removeSyncPlay(text) {
+    let config;
+    try {
+        config = JSON.parse(text);
+    } catch (err) {
+        throw new Error(`config.json: not valid JSON (${err.message})`);
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config) || !Array.isArray(config.plugins) ||
+        !config.plugins.every(entry => typeof entry === 'string')) {
+        throw new Error('config.json: expected an object with a "plugins" array of strings');
+    }
+    const found = config.plugins.filter(entry => entry === SYNCPLAY_PLUGIN).length;
+    if (found !== 1) {
+        throw new Error(`config.json: expected exactly one "${SYNCPLAY_PLUGIN}" plugin entry, found ${found}`);
+    }
+    config.plugins = config.plugins.filter(entry => entry !== SYNCPLAY_PLUGIN);
+    return JSON.stringify(config, null, 2) + '\n';
+}
+
+// Rewrite the copied www/config.json, which webSettings.getPlugins reads at runtime.
+function patchWebConfig(done) {
+    const file = path.join(paths.assets.dest, 'config.json');
+    if (!fs.existsSync(file)) {
+        return done(new Error(`config.json: ${file} missing; jellyfin-web dist has no config.json`));
+    }
+    fs.writeFileSync(file, removeSyncPlay(fs.readFileSync(file, 'utf8')));
+    done();
+}
+
 // Default build task
 const build = gulp.series(
     clean,
     searchFonts,
-    gulp.parallel(copy, copySrc, modifyIndex)
+    gulp.parallel(copy, copySrc, modifyIndex),
+    patchWebConfig
 );
 
 // Export tasks so they can be run individually
@@ -182,7 +216,8 @@ export {
     clean,
     copy,
     copySrc,
-    modifyIndex
+    modifyIndex,
+    patchWebConfig
 };
 // Export default task
 export default build;

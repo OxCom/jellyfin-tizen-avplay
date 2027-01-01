@@ -88,7 +88,18 @@ async function setup(t, opts) {
         schema: 1, engine: 'avplay', preset: 'automatic', fallback: o.fallback !== false, debug: !!o.debug
     }));
     const xhr = createXhrFactory();
+    // The blocker listens on window; the sandbox context is the window.
+    const windowListeners = [];
     const globals = {
+        windowListeners: windowListeners,
+        addEventListener(type, fn) { windowListeners.push({ type: type, fn: fn }); },
+        removeEventListener(type, fn) {
+            for (let i = windowListeners.length - 1; i >= 0; i--) {
+                if (windowListeners[i].type === type && windowListeners[i].fn === fn) {
+                    windowListeners.splice(i, 1);
+                }
+            }
+        },
         document: documentWithRoot(),
         localStorage: storage,
         XMLHttpRequest: xhr.FakeXhr,
@@ -949,15 +960,18 @@ test('startup failure twice triggers exactly one replay with html5 eligible', as
     assert.deepEqual(s.m.illegal, []);
 });
 
-// playbackManager's changeStream retry calls play() without loading.show(), and the
-// failed first attempt already hid the indicator.
+// playbackManager's changeStream retry calls play() without loading.show(). A fullscreen
+// failure that may be retried keeps the indicator; giving up hides it.
 test('a fullscreen retry of a failed item shows the loading indicator again', async (t) => {
     const s = await setupFallback(t);
     await failStartup(s, ITEM, { fullscreen: true });
     assert.equal(s.deps.loadingShown, 0);
+    assert.equal(s.deps.loadingHidden, 0);
     await failStartup(s, ITEM, Object.assign({ fullscreen: true }, TRANSCODE));
     assert.equal(s.deps.loadingShown, 1);
-    assert.equal(s.deps.loadingHidden, 2);
+    assert.equal(s.deps.loadingHidden, 0);
+    s.player.destroy();
+    assert.equal(s.deps.loadingHidden, 1);
 });
 
 test('a first play does not show the loading indicator itself', async (t) => {
@@ -3269,4 +3283,665 @@ test('a time reading below the reveal base becomes the new base', async (t) => {
     assert.equal(revealed(s), false);
     s.m.fire('oncurrentplaytime', 150);
     assert.equal(revealed(s), true);
+});
+
+const KEY_EVENTS = ['keydown', 'keyup', 'keypress'];
+const POINTER_EVENTS = ['click', 'dblclick', 'mousedown', 'mouseup', 'mousemove', 'pointerdown', 'pointermove',
+    'pointerup', 'touchstart', 'touchmove', 'touchend', 'wheel', 'contextmenu'];
+const FS_PROGRESSIVE = Object.assign({ fullscreen: true }, PROGRESSIVE);
+const FS_RESTARTED = Object.assign({ fullscreen: true }, RESTARTED);
+
+function blockerCount(s) {
+    return s.ctx.document.body.children.filter((el) => el.className === 'avplay-blocker').length;
+}
+
+function listenerCount(s, types) {
+    assert.equal(s.ctx.document.listeners.filter((l) => types.indexOf(l.type) >= 0).length, 0);
+    return s.ctx.windowListeners.filter((l) => types.indexOf(l.type) >= 0).length;
+}
+
+function isBlocked(s) {
+    return blockerCount(s) === 1 && listenerCount(s, KEY_EVENTS) === KEY_EVENTS.length &&
+        listenerCount(s, POINTER_EVENTS) === POINTER_EVENTS.length;
+}
+
+function isUnblocked(s) {
+    return blockerCount(s) === 0 && listenerCount(s, KEY_EVENTS) === 0 && listenerCount(s, POINTER_EVENTS) === 0;
+}
+
+// After a handled Back or Exit: layer and pointer listeners gone, keys still swallowed.
+function isGuarded(s) {
+    return blockerCount(s) === 0 && listenerCount(s, POINTER_EVENTS) === 0 &&
+        listenerCount(s, KEY_EVENTS) === KEY_EVENTS.length;
+}
+
+function sendKey(s, type, keyCode, key) {
+    const ev = { type: type, keyCode: keyCode, key: key || '', stopped: false, prevented: false,
+        stopPropagation() { ev.stopped = true; }, preventDefault() { ev.prevented = true; },
+        stopImmediatePropagation() {} };
+    s.ctx.windowListeners.filter((l) => l.type === type).slice().forEach((l) => l.fn(ev));
+    return ev;
+}
+
+function pressKey(s, keyCode, key) {
+    return sendKey(s, 'keydown', keyCode, key);
+}
+
+function releaseKey(s, keyCode, key) {
+    return sendKey(s, 'keyup', keyCode, key);
+}
+
+// A fullscreen restart driven up to the point where playbackManager must play the new stream.
+async function restartFullscreen(s) {
+    await startPlayback(s, FS_PROGRESSIVE);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(revealed(s), true);
+    assert.equal(isUnblocked(s), true);
+    s.m.setCurrentTime(5000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+}
+
+test('a fullscreen play blocks input from play() until the picture shows', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', fullscreen: true }));
+    assert.equal(isBlocked(s), true);
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    assert.equal(isBlocked(s), true);
+    s.m.fire('oncurrentplaytime', 40);
+    assert.deepEqual(await p, { ok: true });
+    // The first frame is not yet a picture, so the page stays opaque and blocked.
+    assert.equal(isBlocked(s), true);
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(revealed(s), true);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('pointer input is swallowed during startup and passes after the picture shows', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', fullscreen: true });
+    POINTER_EVENTS.forEach((type) => {
+        const ev = sendKey(s, type, 0);
+        assert.equal(ev.stopped, true, type);
+        assert.equal(ev.prevented, true, type);
+    });
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 40);
+    s.m.fire('oncurrentplaytime', 300);
+    POINTER_EVENTS.forEach((type) => {
+        assert.equal(sendKey(s, type, 0).stopped, false, type);
+    });
+});
+
+test('a play that is not fullscreen never blocks input', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    assert.equal(isUnblocked(s), true);
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 40);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(isUnblocked(s), true);
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('a play that is not fullscreen removes the blocker of the startup it supersedes', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: 'http://host/Videos/a/stream', fullscreen: true });
+    await settle();
+    assert.equal(isBlocked(s), true);
+    s.player.play({ url: 'http://host/Videos/b/stream' });
+    assert.equal(isUnblocked(s), true);
+});
+
+test('a display activation failure on a fullscreen play leaves no blocker', async (t) => {
+    const s = await setup(t);
+    s.ctx.document.body.insertBefore = function () { throw new Error('boom'); };
+    const result = await outcome(s.player.play({ url: URL_SECRET, fullscreen: true }));
+    assert.equal(result.ok, false);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('a startup failure without a possible retry removes the blocker and the spinner', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true }));
+    await settle();
+    assert.equal(isBlocked(s), true);
+    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
+    assert.deepEqual(await p, { ok: false, name: 'NotSupportedError' });
+    assert.equal(isUnblocked(s), true);
+    assert.equal(s.deps.loadingHidden, 1);
+});
+
+test('a startup timeout without a possible retry removes the blocker', async (t) => {
+    const s = await setup(t);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true }));
+    await settle();
+    t.mock.timers.tick(600000);
+    assert.equal((await p).ok, false);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('leaving the page during startup removes the blocker', async (t) => {
+    const s = await setup(t);
+    recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM }));
+    await settle();
+    assert.equal(isBlocked(s), true);
+    leavePage(s);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(isUnblocked(s), true);
+});
+
+test('stop and destroy during startup remove the blocker', async (t) => {
+    const s = await setup(t);
+    let p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true }));
+    await settle();
+    await s.player.stop();
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(isUnblocked(s), true);
+    p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true }));
+    await settle();
+    assert.equal(isBlocked(s), true);
+    await s.player.destroy();
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(isUnblocked(s), true);
+});
+
+test('a superseding fullscreen play keeps one blocker that the stale startup cannot remove', async (t) => {
+    const s = await setup(t);
+    const a = outcome(s.player.play({ url: 'http://host/Videos/a/stream', fullscreen: true, item: ITEM }));
+    await settle();
+    const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream', fullscreen: true, item: OTHER }));
+    assert.deepEqual(await a, { ok: true });
+    await settle();
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(isBlocked(s), true);
+    // The old generation's leave, first-frame and startup timers must not touch the new blocker.
+    t.mock.timers.tick(5000);
+    await settle();
+    assert.equal(isBlocked(s), true);
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 40);
+    assert.deepEqual(await b, { ok: true });
+    assert.equal(isBlocked(s), true);
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('keys other than Back, Stop and Exit are swallowed during startup and change nothing', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM });
+    await settle();
+    [13, 37, 38, 39, 40, 415, 19, 10252, 412, 417, 10232, 10233].forEach((code) => {
+        const ev = pressKey(s, code);
+        assert.equal(ev.stopped, true, String(code));
+        assert.equal(ev.prevented, true, String(code));
+    });
+    t.mock.timers.tick(0);
+    await settle();
+    assert.deepEqual(stops, []);
+    assert.equal(count(s.m, 'close'), 0);
+    assert.equal(isBlocked(s), true);
+});
+
+[[10009, ''], [27, 'Escape'], [8, 'Backspace'], [413, 'MediaStop']].forEach(([code, key]) => {
+    test('Back (' + code + ') during startup closes AVPlay, hides the spinner and stops playback', async (t) => {
+        const s = await setup(t);
+        const stops = recordStops(s);
+        const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM }));
+        await settle();
+        const hidden = s.deps.loadingHidden;
+        const ev = pressKey(s, code, key);
+        assert.equal(ev.stopped, true);
+        assert.equal(ev.prevented, true);
+        assert.equal(isGuarded(s), true);
+        assert.equal(s.deps.loadingHidden, hidden + 1);
+        // A repeat of the key is swallowed and starts nothing.
+        assert.equal(pressKey(s, code, key).stopped, true);
+        assert.deepEqual(await p, { ok: true });
+        await settle();
+        assert.equal(count(s.m, 'close'), 1);
+        t.mock.timers.tick(0);
+        await settle();
+        assert.deepEqual(stops, [s.player]);
+        assert.equal(fired(s, 'stopped').length, 1);
+        assert.equal(count(s.m, 'play'), 0);
+        assert.equal(revealed(s), false);
+        assert.equal(releaseKey(s, code, key).stopped, true);
+        assert.equal(isUnblocked(s), true);
+        assert.deepEqual(s.m.illegal, []);
+    });
+});
+
+test('the key guard after Back ends after 1500 ms without a keyup', async (t) => {
+    const s = await setup(t);
+    recordStops(s);
+    s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM });
+    await settle();
+    pressKey(s, 10009);
+    assert.equal(isGuarded(s), true);
+    t.mock.timers.tick(1499);
+    assert.equal(isGuarded(s), true);
+    t.mock.timers.tick(1);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('Back after the first frame but before the picture stops playback', async (t) => {
+    const s = await setup(t);
+    const stops = recordStops(s);
+    await startPlayback(s, { fullscreen: true, item: ITEM });
+    assert.equal(isBlocked(s), true);
+    const ev = pressKey(s, 10009);
+    assert.equal(ev.stopped, true);
+    assert.equal(isGuarded(s), true);
+    await settle();
+    assert.deepEqual(stops, [s.player]);
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(count(s.m, 'close'), 1);
+    releaseKey(s, 10009);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('a restart blocks input until the new stream shows', async (t) => {
+    const s = await setupRestart(t);
+    await restartFullscreen(s);
+    assert.equal(isBlocked(s), true);
+    await startPlayback(s, FS_RESTARTED);
+    assert.equal(isBlocked(s), true);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(revealed(s), true);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('a restart of a playback that is not fullscreen does not block', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('the 20 s restart error removes the blocker', async (t) => {
+    const s = await setupRestart(t);
+    await restartFullscreen(s);
+    assert.equal(isBlocked(s), true);
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('stop during the restart gap removes the blocker', async (t) => {
+    const s = await setupRestart(t);
+    await restartFullscreen(s);
+    await s.player.stop();
+    assert.equal(isUnblocked(s), true);
+});
+
+// The stop path closes AVPlay, clears the 20 s restart timer and keeps the late restart out.
+async function assertRestartGapStopped(s, t, closes) {
+    assert.equal(count(s.m, 'close'), closes + 1);
+    assert.equal(fired(s, 'stopped').length, 1);
+    const opens = count(s.m, 'open');
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, FS_RESTARTED))), { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'open'), opens);
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(fired(s, 'error').length, 0);
+}
+
+test('Back during the restart gap stops playback through playbackManager and drops the late restart', async (t) => {
+    const s = await setupRestart(t);
+    const stops = recordStops(s);
+    await restartFullscreen(s);
+    const hidden = s.deps.loadingHidden;
+    const closes = count(s.m, 'close');
+    const ev = pressKey(s, 10009);
+    assert.equal(ev.stopped, true);
+    assert.equal(isGuarded(s), true);
+    await settle();
+    assert.deepEqual(stops, [s.player]);
+    assert.equal(s.deps.loadingHidden, hidden + 1);
+    await assertRestartGapStopped(s, t, closes);
+    releaseKey(s, 10009);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('Back during the restart gap without playbackManager.stop stops the player itself', async (t) => {
+    const s = await setupRestart(t);
+    await restartFullscreen(s);
+    const closes = count(s.m, 'close');
+    pressKey(s, 10009);
+    await settle();
+    await assertRestartGapStopped(s, t, closes);
+});
+
+// playbackManager's transcode retry comes through changeStream after a server round trip.
+const RETRY = Object.assign({ fullscreen: true, item: ITEM, resetSubtitleOffset: false }, TRANSCODE);
+
+test('a fullscreen startup failure that may be retried keeps the blocker and the spinner', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true });
+    assert.equal(isBlocked(s), true);
+    assert.equal(s.deps.loadingHidden, 0);
+    assert.equal(revealed(s), false);
+    await startPlayback(s, RETRY);
+    assert.equal(isBlocked(s), true);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('the retry gap ends after 30 s without a play', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true });
+    t.mock.timers.tick(29999);
+    assert.equal(isBlocked(s), true);
+    t.mock.timers.tick(1);
+    assert.equal(isUnblocked(s), true);
+    assert.equal(s.deps.loadingHidden, 1);
+});
+
+test('stop and destroy in the retry gap remove the blocker and the spinner', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true });
+    await s.player.stop();
+    assert.equal(isUnblocked(s), true);
+    assert.equal(s.deps.loadingHidden, 1);
+    await failStartup(s, ITEM, { fullscreen: true });
+    assert.equal(isBlocked(s), true);
+    await s.player.destroy();
+    assert.equal(isUnblocked(s), true);
+    assert.equal(s.deps.loadingHidden, 2);
+    t.mock.timers.tick(30000);
+    assert.equal(s.deps.loadingHidden, 2);
+});
+
+test('giving up after the retry failed removes the blocker before the HTML5 replay', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true });
+    t.mock.timers.tick(100);
+    await failStartup(s, ITEM, Object.assign({ fullscreen: true, resetSubtitleOffset: false }, TRANSCODE));
+    assert.equal(isBlocked(s), true);
+    s.player.destroy();
+    assert.equal(isUnblocked(s), true);
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 1);
+});
+
+test('Back in the retry gap stops playback, drops the late retry and reports the stop after it', async (t) => {
+    const s = await setupFallback(t);
+    const stops = recordStops(s);
+    holdCurrentPlayer(s, { player: s.player });
+    await failStartup(s, ITEM, { fullscreen: true });
+    const ev = pressKey(s, 10009);
+    assert.equal(ev.stopped, true);
+    assert.equal(isGuarded(s), true);
+    assert.equal(s.deps.loadingHidden, 1);
+    assert.deepEqual(stops, [s.player]);
+    const opens = count(s.m, 'open');
+    assert.deepEqual(await outcome(s.player.play(RETRY)), { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'open'), opens);
+    assert.equal(fired(s, 'stopped').length, 0);
+    // playbackManager marks the resolved retry started, so the stop report must follow it.
+    t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 1);
+    releaseKey(s, 10009);
+    assert.equal(isUnblocked(s), true);
+    // No HTML5 replay after the user stopped, and a user play of the item works.
+    s.player.destroy();
+    t.mock.timers.tick(1);
+    assert.equal(s.deps.playbackManager.plays.length, 0);
+    await startPlayback(s, { fullscreen: true, item: ITEM });
+    assert.equal(count(s.m, 'open'), opens + 1);
+});
+
+function installTizen(s, order) {
+    const exits = order || [];
+    s.ctx.tizen = { application: { getCurrentApplication() { return { exit() { exits.push('exit'); } }; } } };
+    return exits;
+}
+
+function recordStopsInto(s, order) {
+    s.deps.playbackManager.stop = function (player) { order.push('stop'); return player.stop(); };
+}
+
+test('Exit during startup closes AVPlay and stops playback before the application exits', async (t) => {
+    const s = await setup(t);
+    const order = [];
+    installTizen(s, order);
+    recordStopsInto(s, order);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM }));
+    await settle();
+    const ev = pressKey(s, 10182, 'Exit');
+    assert.equal(ev.stopped, true);
+    assert.equal(isGuarded(s), true);
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(order, []);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.deepEqual(order, ['stop', 'exit']);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+test('Exit prefers the app shell exit, which tizen.js implements', async (t) => {
+    const s = await setup(t);
+    const exits = installTizen(s);
+    s.ctx.NativeShell = { AppHost: { exit() { exits.push('shell'); } } };
+    await startPlayback(s, { fullscreen: true, item: ITEM });
+    pressKey(s, 0, 'Exit');
+    await settle();
+    t.mock.timers.tick(0);
+    assert.equal(count(s.m, 'close'), 1);
+    assert.deepEqual(exits, ['shell']);
+});
+
+test('Exit without any exit API still closes AVPlay, hides the spinner and reports the stop', async (t) => {
+    const s = await setup(t);
+    s.ctx.tizen = { application: { getCurrentApplication() { throw new Error('denied'); } } };
+    const stops = recordStops(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, fullscreen: true, item: ITEM }));
+    await settle();
+    const hidden = s.deps.loadingHidden;
+    pressKey(s, 10182);
+    assert.deepEqual(await p, { ok: true });
+    await settle();
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(s.deps.loadingHidden, hidden + 1);
+    assert.deepEqual(stops, [s.player]);
+    assert.equal(fired(s, 'stopped').length, 1);
+    releaseKey(s, 10182);
+    assert.equal(isUnblocked(s), true);
+});
+
+test('Exit during the restart gap stops playback before the application exits', async (t) => {
+    const s = await setupRestart(t);
+    const order = [];
+    installTizen(s, order);
+    recordStopsInto(s, order);
+    await restartFullscreen(s);
+    const closes = count(s.m, 'close');
+    pressKey(s, 10182, 'Exit');
+    await settle();
+    t.mock.timers.tick(0);
+    assert.deepEqual(order, ['stop', 'exit']);
+    await assertRestartGapStopped(s, t, closes);
+});
+
+test('Exit is not handled when nothing is blocked', async (t) => {
+    const s = await setup(t);
+    const exits = installTizen(s);
+    await startPlayback(s, { item: ITEM });
+    const ev = pressKey(s, 10182, 'Exit');
+    assert.equal(ev.stopped, false);
+    await settle();
+    t.mock.timers.tick(0);
+    assert.deepEqual(exits, []);
+    assert.equal(count(s.m, 'close'), 0);
+});
+
+// Back in the retry gap, then the user plays on; playbackManager's changeStream retry is still in flight.
+async function backInRetryGap(s) {
+    recordStops(s);
+    await failStartup(s, ITEM, { fullscreen: true });
+    pressKey(s, 10009);
+    releaseKey(s, 10009);
+    assert.equal(isUnblocked(s), true);
+}
+
+async function assertLateRetrySwallowed(s, t) {
+    const opens = count(s.m, 'open');
+    const closes = count(s.m, 'close');
+    const playing = fired(s, 'playing').length;
+    const stopped = fired(s, 'stopped').length;
+    // Not awaited: a retry that wrongly opens AVPlay would never settle.
+    let result = null;
+    outcome(s.player.play(RETRY)).then((r) => { result = r; });
+    await settle();
+    assert.deepEqual(result, { ok: true });
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'open'), opens);
+    assert.equal(count(s.m, 'close'), closes);
+    assert.equal(fired(s, 'playing').length, playing);
+    // The user's playback is active, so no stop is reported for the dropped retry.
+    assert.equal(fired(s, 'stopped').length, stopped);
+    assert.equal(s.player.paused(), false);
+}
+
+test('after Back in the retry gap a replay of the item plays and the late retry cannot replace it', async (t) => {
+    const s = await setupFallback(t);
+    await backInRetryGap(s);
+    const opens = count(s.m, 'open');
+    await startPlayback(s, { fullscreen: true, item: ITEM });
+    assert.equal(count(s.m, 'open'), opens + 1);
+    await assertLateRetrySwallowed(s, t);
+});
+
+test('after Back in the retry gap the next item plays and the late retry cannot replace it', async (t) => {
+    const s = await setupFallback(t);
+    await backInRetryGap(s);
+    await startPlayback(s, { fullscreen: true, item: OTHER });
+    await assertLateRetrySwallowed(s, t);
+});
+
+test('a restart of the replayed item within 30 s of Back in the retry gap still plays', async (t) => {
+    const s = await setupFallback(t);
+    s.seeks = [];
+    s.deps.playbackManager.seek = function (ticks, player) { s.seeks.push([ticks, player]); };
+    await backInRetryGap(s);
+    // PROGRESSIVE is the same item; its restart play carries resetSubtitleOffset false.
+    await restartFullscreen(s);
+    const opens = count(s.m, 'open');
+    await startPlayback(s, FS_RESTARTED);
+    assert.equal(count(s.m, 'open'), opens + 1);
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('a dropped late retry reports no stop when playbackManager no longer holds the player', async (t) => {
+    const s = await setupFallback(t);
+    holdCurrentPlayer(s, { player: null });
+    await backInRetryGap(s);
+    const stopped = fired(s, 'stopped').length;
+    let result = null;
+    outcome(s.player.play(RETRY)).then((r) => { result = r; });
+    await settle();
+    assert.deepEqual(result, { ok: true });
+    t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, stopped);
+});
+
+test('the cancelled retry mark expires after 30 s', async (t) => {
+    const s = await setupFallback(t);
+    const clock = fakeClock(s);
+    await backInRetryGap(s);
+    clock.now += 30001;
+    const opens = count(s.m, 'open');
+    s.player.play(RETRY);
+    await settle();
+    assert.equal(count(s.m, 'open'), opens + 1);
+});
+
+test('the cancelled retry mark still holds just before 30 s', async (t) => {
+    const s = await setupFallback(t);
+    const clock = fakeClock(s);
+    await backInRetryGap(s);
+    clock.now += 29999;
+    const opens = count(s.m, 'open');
+    let result = null;
+    outcome(s.player.play(RETRY)).then((r) => { result = r; });
+    await settle();
+    assert.deepEqual(result, { ok: true });
+    assert.equal(count(s.m, 'open'), opens);
+});
+
+// playbackManager ignores a stop while it changes the stream (onPlaybackStopped returns on
+// isChangingStream) and keeps the player as current; a handled stop removes it.
+function holdCurrentPlayer(s, holds) {
+    s.deps.playbackManager.getCurrentPlayer = function () { return holds.player; };
+}
+
+test('Back in the restart gap while playbackManager ignores the stop reports one stop after the late play', async (t) => {
+    const s = await setupRestart(t);
+    const holds = { player: s.player };
+    holdCurrentPlayer(s, holds);
+    recordStops(s);
+    await restartFullscreen(s);
+    pressKey(s, 10009);
+    await settle();
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, FS_RESTARTED))), { ok: true });
+    assert.equal(fired(s, 'stopped').length, 1);
+    t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 2);
+    t.mock.timers.tick(1000);
+    assert.equal(fired(s, 'stopped').length, 2);
+});
+
+test('a cancelled late restart reports no second stop when playbackManager already removed the player', async (t) => {
+    const s = await setupRestart(t);
+    const holds = { player: s.player };
+    holdCurrentPlayer(s, holds);
+    recordStops(s);
+    await restartFullscreen(s);
+    pressKey(s, 10009);
+    await settle();
+    holds.player = null;
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, FS_RESTARTED))), { ok: true });
+    t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+test('a cancelled late restart reports no stop once a new playback is active', async (t) => {
+    const s = await setupRestart(t);
+    const holds = { player: s.player };
+    holdCurrentPlayer(s, holds);
+    recordStops(s);
+    await restartFullscreen(s);
+    pressKey(s, 10009);
+    await settle();
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, FS_RESTARTED))), { ok: true });
+    s.player.play(Object.assign({}, OTHER_STREAM, { fullscreen: true }));
+    t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 1);
 });

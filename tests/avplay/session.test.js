@@ -174,6 +174,104 @@ test('close twice calls native close once', async () => {
     assert.deepEqual(s.m.illegal, []);
 });
 
+test('close after open calls native stop and close even when the native state reads NONE', async () => {
+    const s = setup();
+    await s.session.open('http://host/a', {});
+    // AVPlay can report NONE while it still holds a stream, e.g. after a native error.
+    s.m.setState('NONE');
+    await s.session.close();
+    assert.deepEqual(names(s.m).slice(-2), ['stop', 'close']);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a close after a completed close makes no native call', async () => {
+    const s = setup();
+    await s.session.open('http://host/a', {});
+    await s.session.close();
+    const before = s.m.calls.length;
+    await s.session.close();
+    assert.equal(s.m.calls.length, before);
+});
+
+test('a first open never waits', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    s.session.open('http://host/a', {});
+    assert.deepEqual(names(s.m), ['open', 'setListener']);
+});
+
+test('an open right after a close waits 500 ms before the native open', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    const opens = () => names(s.m).filter((n) => n === 'open').length;
+    await s.session.open('http://host/a', {});
+    await s.session.close();
+    let done = false;
+    s.session.open('http://host/b', {}).then(() => { done = true; });
+    await flush();
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(499);
+    await flush();
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(opens(), 2);
+    assert.equal(done, true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('an open after a close that aborted a running prepare waits 1500 ms', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    const opens = () => names(s.m).filter((n) => n === 'open').length;
+    await s.session.open('http://host/a', {});
+    const prep = outcome(s.session.prepare());
+    await flush();
+    await s.session.close();
+    assert.deepEqual(await prep, { ok: false, name: 'AbortError' });
+    s.session.open('http://host/b', {});
+    t.mock.timers.tick(1499);
+    await flush();
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(opens(), 2);
+});
+
+test('an open after a close that followed a timed-out prepare waits 1500 ms', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup(null, { prepareTimeoutMs: 1000, prepareLimitMs: 5000 });
+    const opens = () => names(s.m).filter((n) => n === 'open').length;
+    await s.session.open('http://host/a', {});
+    const prep = outcome(s.session.prepare());
+    await flush();
+    t.mock.timers.tick(1000);
+    assert.deepEqual(await prep, { ok: false, name: 'TimeoutError' });
+    await s.session.close();
+    s.session.open('http://host/b', {});
+    t.mock.timers.tick(1499);
+    await flush();
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(opens(), 2);
+});
+
+test('a close during the wait after a close drops the waiting open', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    await s.session.open('http://host/a', {});
+    await s.session.close();
+    const waiting = outcome(s.session.open('http://host/b', {}));
+    await flush();
+    await s.session.close();
+    assert.deepEqual(await waiting, { ok: false, name: 'AbortError' });
+    t.mock.timers.tick(1500);
+    await flush();
+    assert.equal(names(s.m).filter((n) => n === 'open').length, 1);
+    assert.equal(names(s.m).filter((n) => n === 'close').length, 1);
+});
+
 test('close does not wait for an unfinished prepare', async () => {
     const s = setup();
     await s.session.open('http://host/a', {});
@@ -244,6 +342,8 @@ test('close after a timed-out seek still closes and the session stays usable', a
     assert.equal(names(s.m).slice(-1)[0], 'close');
     assert.equal(s.session.state(), 'NONE');
 
+    // The next open waits OPEN_AFTER_CLOSE_MS after a native close.
+    t.mock.timers.tick(500);
     await openAndPrepare(s);
     assert.equal(s.session.state(), 'READY');
 });
@@ -416,7 +516,8 @@ test('suspend and restore queued before a new open are dropped with AbortError',
     assert.equal(names(s.m).indexOf('restore'), -1);
 });
 
-test('a seek requested after close and reopen runs on the new item, never on the old one', async () => {
+test('a seek requested after close and reopen runs on the new item, never on the old one', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const s = setup();
     await openAndPrepare(s);
     await s.session.play();
@@ -514,6 +615,7 @@ test('close aborts a running seek and closes at once; the late seek callback is 
     seekCall[1][1]();
     await flush();
     assert.equal(s.session.state(), 'NONE');
+    t.mock.timers.tick(500);
     await openAndPrepare(s);
     assert.equal(s.session.state(), 'READY');
 });

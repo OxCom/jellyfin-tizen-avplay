@@ -1,0 +1,13 @@
+/* Image fade-in down to 1 ms. The animation still runs: imageLoader hides the blurhash canvas on animationend. */
+.layout-tv .lazy-image-fadein-fast,
+.layout-tv .lazy-image-fadein {
+    -webkit-animation-duration: 1ms !important;
+    animation-duration: 1ms !important;
+}
+
+/* No button focus animation; the focus zoom (transform: scale) stays. */
+.layout-tv .emby-button,
+.layout-tv .paper-icon-button-light {
+    -webkit-transition: none !important;
+    transition: none !important;
+}

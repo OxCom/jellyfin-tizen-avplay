@@ -38,6 +38,23 @@ first of these:
 A start found by polling has already seen time rise, so it turns transparent at once. The
 timeline marks the moment as `picture shown` with the reason.
 
+From a fullscreen `play()` until that moment, a dark layer at 60 % opacity covers the page
+(`avplay-blocker`, `src/avplay/display.js`, `block`). Extra actions during startup can crash
+the app. So the layer swallows every key, media keys included, and all mouse, pointer, touch
+and wheel events. Back (10009, Escape, Backspace) and Stop (413) stop
+the playback and close AVPlay, and the page underneath stays. When the Exit key (10182) reaches
+the app, it stops the same way and then closes the application. After Back, Stop or Exit all
+keys stay swallowed until that key is released, for at most 1.5 s. Held keys repeat, and a
+repeat would otherwise reach jellyfin-web's own Back or exit.
+
+A leave, a stop or the 20 s restart error removes the layer. A startup failure removes it too,
+unless the play was fullscreen and playbackManager may retry the item with a transcode. Then the
+layer and the spinner stay through the server round trip until the retry plays. They go when
+the player is stopped or destroyed, or after 30 s with no retry. Back in that gap stops the
+playback, and the player drops the late retry (`retry cancelled` in the timeline). This holds
+for 30 s, also when the user starts the item or another one meanwhile. A restart
+puts the layer back until the new stream shows a picture.
+
 A progressive transcode (`stream.ts`) is one long HTTP response. A paused player stops reading
 it, and the server drops the connection after its send timeout (nginx default 60 s). On resume
 after a pause of 30 s or more, the player therefore asks playbackManager to restart the stream

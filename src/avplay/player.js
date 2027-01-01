@@ -29,6 +29,8 @@
     var EARLY_END_MS = 30000;
     // playbackManager's changeStream has no error path, so a restart that never plays is an error.
     var RESTART_TIMEOUT_MS = 20000;
+    // playbackManager's transcode retry needs a PlaybackInfo round trip; past this none is coming.
+    var RETRY_GAP_MS = 30000;
     // A start found only by polling is watched: frozen time for this many polls is an error.
     var STALL_POLLS = 40;
     // With no oncurrentplaytime for this many polls, the poll drives timeupdate instead.
@@ -130,6 +132,24 @@
 
     function ignore() {}
 
+    // tizen.js's AppHost.exit posts the event and calls tizen.application; the direct call is
+    // the fallback when the shell is missing.
+    function exitApplication() {
+        try {
+            var shell = window.NativeShell;
+            if (shell && shell.AppHost && typeof shell.AppHost.exit === 'function') {
+                shell.AppHost.exit();
+                return;
+            }
+            var app = window.tizen && window.tizen.application;
+            if (app && typeof app.getCurrentApplication === 'function') {
+                app.getCurrentApplication().exit();
+            }
+        } catch (e) {
+            ns.log.warn(TAG, 'application exit failed', { error: e && e.name });
+        }
+    }
+
     function now() {
         return new Date().getTime();
     }
@@ -225,6 +245,11 @@
         this._pendingRestart = null;
         this._pausePending = false;
         this._fallback = null;
+        // Between a failed fullscreen start and playbackManager's transcode retry.
+        this._retryGap = false;
+        this._retryGapTimer = null;
+        // The item whose retry the user cancelled with Back in that gap.
+        this._cancelledRetry = null;
         this._profile = null;
         this._preset = null;
         this._overlay = null;
@@ -379,8 +404,19 @@
         if (restart && restart.cancelled) {
             ns.log.info(TAG, 'restart cancelled', { generation: token });
             diag().mark('restart cancelled');
+            // playbackManager ignores a stop while it changes the stream (onPlaybackStopped
+            // returns on isChangingStream) and keeps this player as current. It takes this resolve
+            // as a start, so a stop follows; a handled stop has already removed the player.
+            if (!self._active) {
+                self._deferStopReport();
+            }
             return Promise.resolve();
         }
+        // The player's own restart play looks like a retry; a live restart is never one.
+        if (!restart && self._takeCancelledRetry(o)) {
+            return Promise.resolve();
+        }
+        self._clearRetryGap();
         // A play after a startup failure is playbackManager's transcode retry or a new item.
         var failed = self._fallback;
         var retry = !!failed && !!o.item && failed.item.Id === o.item.Id;
@@ -396,6 +432,7 @@
             self._subtitleIndex = -1;
         }
         if (!isAvailable()) {
+            ns.avplayDisplay.unblock();
             if (self._loading) {
                 self._loading.hide();
             }
@@ -408,6 +445,7 @@
             self._fallback = failed;
             ns.log.warn(TAG, 'retry skipped: the same transcode timed out', { retries: self._retries });
             diag().error('retry skipped', { reason: 'transcode timed out', retries: self._retries });
+            ns.avplayDisplay.unblock();
             if (self._loading) {
                 self._loading.hide();
             }
@@ -480,6 +518,14 @@
                 }
                 self._failStartup(gen, e);
                 return;
+            }
+            // Blocked only once nothing before the startup chain can throw. A fullscreen start ends
+            // in _reveal, a failure, a leave or a teardown; each unblocks.
+            if (!o.fullscreen) {
+                ns.avplayDisplay.unblock();
+            }
+            if (o.fullscreen) {
+                self._block();
             }
             Promise.all([opened, rect]).then(function () {
                 phase('preparing');
@@ -672,12 +718,86 @@
         this._destroySubtitles();
         getSession().close().then(null, ignore);
         ns.avplayDisplay.deactivate();
-        // playbackManager hides its loading indicator only when play() resolves; HTML5's
-        // play() resolves and reports errors later, so without this the spinner stays.
+        // playbackManager may retry the item after a server round trip; until then input stays
+        // blocked and its spinner stays up (it hides it only when play() resolves).
+        if (this._fallback && this._options.fullscreen) {
+            this._startRetryGap();
+            st.reject(failure);
+            return;
+        }
+        // HTML5's play() resolves and reports errors later, so without this the spinner stays.
         if (this._loading) {
             this._loading.hide();
         }
         st.reject(failure);
+    };
+
+    AvplayPlayer.prototype._startRetryGap = function () {
+        var self = this;
+        self._block();
+        self._retryGap = true;
+        window.clearTimeout(self._retryGapTimer);
+        self._retryGapTimer = window.setTimeout(function () {
+            self._retryGapTimer = null;
+            ns.log.warn(TAG, 'no retry arrived', { generation: token });
+            diag().mark('retry gap ended', { reason: 'timeout' });
+            self._endRetryGap();
+        }, RETRY_GAP_MS);
+    };
+
+    // A new play takes the gap over, with its own blocker and spinner handling.
+    AvplayPlayer.prototype._clearRetryGap = function () {
+        this._retryGap = false;
+        window.clearTimeout(this._retryGapTimer);
+        this._retryGapTimer = null;
+    };
+
+    AvplayPlayer.prototype._endRetryGap = function () {
+        if (!this._retryGap) {
+            return;
+        }
+        this._clearRetryGap();
+        ns.avplayDisplay.unblock();
+        if (this._loading) {
+            this._loading.hide();
+        }
+    };
+
+    // changeStream plays the retry even after the user stopped; only it sets resetSubtitleOffset
+    // false (playbackmanager.js:1766). A user play in between leaves the mark, so the late retry
+    // cannot replace that play; the mark lasts as long as the retry gap could.
+    AvplayPlayer.prototype._takeCancelledRetry = function (o) {
+        var self = this;
+        var mark = self._cancelledRetry;
+        if (!mark) {
+            return false;
+        }
+        if (now() > mark.until) {
+            self._cancelledRetry = null;
+            return false;
+        }
+        if (!o.item || o.item.Id !== mark.id || o.resetSubtitleOffset !== false) {
+            return false;
+        }
+        self._cancelledRetry = null;
+        ns.log.info(TAG, 'retry cancelled', { generation: token });
+        diag().mark('retry cancelled');
+        // Resolved, so playbackManager marks it started; a stop then ends its handling.
+        self._deferStopReport();
+        return true;
+    };
+
+    // Only while this player is idle and playbackManager still holds it: a handled stop removes
+    // the player, and a user playback on it makes it active.
+    AvplayPlayer.prototype._deferStopReport = function () {
+        var self = this;
+        window.setTimeout(function () {
+            var pm = self._playbackManager;
+            if (self._active || !pm || typeof pm.getCurrentPlayer !== 'function' || pm.getCurrentPlayer() !== self) {
+                return;
+            }
+            self._trigger('stopped', [{ src: null }]);
+        }, 0);
     };
 
     AvplayPlayer.prototype._firstFrame = function (gen) {
@@ -757,6 +877,66 @@
         this._revealTimer = null;
         diag().mark('picture shown', { reason: reason, position: this._lastTime });
         ns.avplayDisplay.reveal();
+        ns.avplayDisplay.unblock();
+    };
+
+    AvplayPlayer.prototype._block = function () {
+        var self = this;
+        ns.avplayDisplay.block(function (kind) {
+            self._blockedKey(kind);
+        });
+    };
+
+    // Back and Exit are the only keys the blocker lets through, and both end the playback.
+    AvplayPlayer.prototype._blockedKey = function (kind) {
+        if (kind === 'exit') {
+            this._exitFromKey();
+            return;
+        }
+        this._backFromKey();
+    };
+
+    AvplayPlayer.prototype._backFromKey = function () {
+        var st = this._startup;
+        if (st && st.gen === token) {
+            this._leftDuringStartup(st.gen);
+            return;
+        }
+        // After the first frame, in a restart gap or in a retry gap there is no startup to abandon.
+        var inRetryGap = this._retryGap;
+        ns.log.info(TAG, 'back while blocked', { generation: this._token, retryGap: inRetryGap });
+        diag().mark('back while blocked', { generation: this._token, retryGap: inRetryGap });
+        this._endRetryGap();
+        ns.avplayDisplay.unblock();
+        this._cancelRestart();
+        if (inRetryGap) {
+            // No HTML5 replay and no late transcode retry after the user stopped.
+            this._fallback = null;
+            var item = this._options.item;
+            this._cancelledRetry = item && item.Id ? { id: item.Id, until: now() + RETRY_GAP_MS } : null;
+        }
+        if (!this._active && !inRetryGap) {
+            return;
+        }
+        var pm = this._playbackManager;
+        if (pm && typeof pm.stop === 'function') {
+            pm.stop(this);
+            return;
+        }
+        this.stop();
+    };
+
+    // Stops like Back, so a failed exit still leaves no spinner and a reported stop.
+    AvplayPlayer.prototype._exitFromKey = function () {
+        ns.log.info(TAG, 'exit while blocked', { generation: this._token });
+        diag().mark('exit while blocked', { generation: this._token });
+        this._backFromKey();
+        // After the native close, and after the stop _leftDuringStartup defers by one tick, so
+        // the stop report goes out before the application ends.
+        function later() {
+            window.setTimeout(exitApplication, 0);
+        }
+        getSession().close().then(later, later);
     };
 
     AvplayPlayer.prototype._timeupdate = function () {
@@ -1109,6 +1289,9 @@
         // (playbackmanager.js:3614); its give-up path after a failure never does.
         this._fallback = null;
         this._cancelRestart();
+        // Inactive after a startup failure, yet the retry gap may still block input.
+        this._endRetryGap();
+        ns.avplayDisplay.unblock();
         if (!this._active) {
             return Promise.resolve();
         }
@@ -1129,6 +1312,9 @@
         var fallback = this._fallback;
         this._fallback = null;
         this._cancelRestart();
+        // Inactive after a startup failure, yet the retry gap may still block input.
+        this._endRetryGap();
+        ns.avplayDisplay.unblock();
         if (fallback) {
             this._scheduleFallback(fallback);
         }
@@ -1232,6 +1418,10 @@
         }
         // The old stream closes behind a transparent page, which shows white until the new one plays.
         ns.avplayDisplay.deactivate();
+        // The new stream's _reveal or _restartFailed unblocks.
+        if (self._options.fullscreen) {
+            self._block();
+        }
         window.clearTimeout(self._restartTimer);
         self._restartTimer = window.setTimeout(function () {
             self._restartTimer = null;
@@ -1256,6 +1446,7 @@
         if (this._loading) {
             this._loading.hide();
         }
+        ns.avplayDisplay.unblock();
         ns.log.warn(TAG, 'stream restart failed', { reason: reason, generation: gen });
         diag().error('stream restart failed', { reason: reason });
         this._lastError = 'NETWORK_ERROR';

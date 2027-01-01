@@ -201,3 +201,270 @@ test('the css check fails when a selector is dropped, a rule is added or display
     assert.throws(() => checkCss(css + '\n.avplay-active .extra { background: transparent !important; }'));
     assert.throws(() => checkCss(css.replace('background: transparent !important;', 'background: transparent !important; display: none;')));
 });
+
+// Mock timers, when a test wants them, must be on before the script loads.
+function loadBlocking() {
+    const doc = createDocumentStub();
+    const listeners = [];
+    const docListeners = [];
+    doc.addEventListener = function (type) { docListeners.push(type); };
+    // The blocker listens on window in the capture phase, ahead of every document listener.
+    const win = {};
+    win.addEventListener = function (type, fn, options) {
+        listeners.push({ type: type, fn: fn, capture: !!options, options: options });
+    };
+    win.removeEventListener = function (type, fn, options) {
+        const capture = !!(options && typeof options === 'object' ? options.capture : options);
+        for (let i = listeners.length - 1; i >= 0; i--) {
+            if (listeners[i].type === type && listeners[i].fn === fn && listeners[i].capture === capture) {
+                listeners.splice(i, 1);
+            }
+        }
+    };
+    doc.body.insertBefore = function (child) {
+        doc.body.children.unshift(child);
+        child.parentNode = doc.body;
+        return child;
+    };
+    let classes = [];
+    doc.documentElement = {
+        classList: {
+            add(c) { if (classes.indexOf(c) < 0) classes.push(c); },
+            remove(c) { classes = classes.filter((x) => x !== c); },
+            contains(c) { return classes.indexOf(c) >= 0; }
+        }
+    };
+    const ctx = loadScripts(['src/avplay/display.js'], {
+        document: doc,
+        localStorage: createLocalStorage(),
+        addEventListener: win.addEventListener,
+        removeEventListener: win.removeEventListener
+    });
+    function send(type, keyCode, key) {
+        const ev = { type: type, keyCode: keyCode, key: key || '', stopped: false, prevented: false, immediate: false,
+            stopPropagation() { ev.stopped = true; }, preventDefault() { ev.prevented = true; },
+            stopImmediatePropagation() { ev.immediate = true; } };
+        listeners.filter((l) => l.type === type).slice().forEach((l) => l.fn(ev));
+        return ev;
+    }
+    function blockers() {
+        return doc.body.children.filter((el) => el.className === 'avplay-blocker');
+    }
+    function ofTypes(types) {
+        return listeners.filter((l) => types.indexOf(l.type) >= 0);
+    }
+    return { display: ctx.JellyfinTizen.avplayDisplay, listeners: listeners, docListeners: docListeners,
+        send: send, blockers: blockers, ofTypes: ofTypes };
+}
+
+const KEY_TYPES = ['keydown', 'keyup', 'keypress'];
+const POINTER_TYPES = ['click', 'dblclick', 'mousedown', 'mouseup', 'mousemove', 'pointerdown', 'pointermove',
+    'pointerup', 'touchstart', 'touchmove', 'touchend', 'wheel', 'contextmenu'];
+const NON_PASSIVE = ['touchstart', 'touchmove', 'touchend', 'wheel'];
+const BLOCKED_KEYS = [13, 37, 38, 39, 40, 19, 412, 415, 417, 10232, 10233, 10252, 48, 403];
+const BACK_KEYS = [[10009, ''], [27, 'Escape'], [8, 'Backspace'], [0, 'Back'], [413, ''], [0, 'MediaStop']];
+
+test('block adds one full-screen dim layer above the page and below the spinner', () => {
+    const b = loadBlocking();
+    b.display.block();
+    b.display.block();
+    assert.equal(b.blockers().length, 1);
+    const el = b.blockers()[0];
+    assert.equal(el.style.position, 'fixed');
+    assert.equal(el.style.left, '0');
+    assert.equal(el.style.top, '0');
+    assert.equal(el.style.width, '100%');
+    assert.equal(el.style.height, '100%');
+    assert.equal(el.style.background, 'rgba(0, 0, 0, 0.6)');
+    assert.equal(el.style.pointerEvents, 'auto');
+    // jellyfin-web's .docspinner sits at 9999999 (components/loading/loading.scss).
+    assert.ok(Number(el.style.zIndex) < 9999999);
+    assert.ok(Number(el.style.zIndex) > 999999);
+    assert.equal(b.display.isBlocked(), true);
+});
+
+test('block installs capture-phase key and pointer listeners on window once, none on document', () => {
+    const b = loadBlocking();
+    b.display.block();
+    b.display.block();
+    assert.deepEqual(b.docListeners, []);
+    assert.deepEqual(b.ofTypes(KEY_TYPES).map((l) => l.type).sort(), KEY_TYPES.slice().sort());
+    assert.deepEqual(b.ofTypes(POINTER_TYPES).map((l) => l.type).sort(), POINTER_TYPES.slice().sort());
+    assert.equal(b.listeners.length, KEY_TYPES.length + POINTER_TYPES.length);
+    assert.ok(b.listeners.every((l) => l.capture));
+    // Old WebKit reads an options object as capture true; newer ones honour passive false.
+    b.ofTypes(NON_PASSIVE).forEach((l) => {
+        assert.equal(l.options.capture, true, l.type);
+        assert.equal(l.options.passive, false, l.type);
+    });
+});
+
+test('while blocked, every pointer event is stopped; after unblock they pass', () => {
+    const b = loadBlocking();
+    b.display.block(function () {});
+    POINTER_TYPES.forEach((type) => {
+        const ev = b.send(type, 0);
+        assert.equal(ev.stopped, true, type);
+        assert.equal(ev.immediate, true, type);
+        assert.equal(ev.prevented, true, type);
+    });
+    b.display.unblock();
+    POINTER_TYPES.forEach((type) => {
+        const ev = b.send(type, 0);
+        assert.equal(ev.stopped, false, type);
+        assert.equal(ev.prevented, false, type);
+    });
+});
+
+test('an event without stopImmediatePropagation is still stopped', () => {
+    const b = loadBlocking();
+    b.display.block(function () {});
+    const ev = { type: 'keydown', keyCode: 40, stopped: false, prevented: false,
+        stopPropagation() { ev.stopped = true; }, preventDefault() { ev.prevented = true; } };
+    b.listeners.filter((l) => l.type === 'keydown').forEach((l) => l.fn(ev));
+    assert.equal(ev.stopped, true);
+    assert.equal(ev.prevented, true);
+});
+
+test('while blocked, navigation, Enter and media keys other than Stop are stopped', () => {
+    const b = loadBlocking();
+    b.display.block(function () {});
+    BLOCKED_KEYS.forEach((code) => {
+        KEY_TYPES.forEach((type) => {
+            const ev = b.send(type, code);
+            assert.equal(ev.stopped, true, type + ' ' + code);
+            assert.equal(ev.immediate, true, type + ' ' + code);
+            assert.equal(ev.prevented, true, type + ' ' + code);
+        });
+    });
+    ['MediaPlayPause', 'MediaTrackNext', 'ArrowDown', 'Enter'].forEach((key) => {
+        assert.equal(b.send('keydown', 0, key).stopped, true, key);
+    });
+});
+
+test('without a handler Back, Stop and Exit pass through the blocker', () => {
+    const b = loadBlocking();
+    b.display.block();
+    BACK_KEYS.concat([[10182, 'Exit']]).forEach((k) => {
+        const ev = b.send('keydown', k[0], k[1]);
+        assert.equal(ev.stopped, false, String(k));
+        assert.equal(ev.prevented, false, String(k));
+    });
+});
+
+test('with a handler Back, Stop and Exit are consumed and reported once per keydown', () => {
+    const b = loadBlocking();
+    const seen = [];
+    b.display.block(function (kind) { seen.push(kind); });
+    BACK_KEYS.forEach((k) => {
+        const ev = b.send('keydown', k[0], k[1]);
+        assert.equal(ev.stopped, true, String(k));
+        assert.equal(ev.prevented, true, String(k));
+    });
+    assert.equal(b.send('keyup', 10009).stopped, true);
+    assert.equal(b.send('keydown', 10182, 'Exit').stopped, true);
+    assert.deepEqual(seen, ['back', 'back', 'back', 'back', 'back', 'back', 'exit']);
+});
+
+test('unblock removes the layer and every listener, and is idempotent', () => {
+    const b = loadBlocking();
+    const seen = [];
+    b.display.block(function (kind) { seen.push(kind); });
+    b.display.unblock();
+    b.display.unblock();
+    assert.equal(b.blockers().length, 0);
+    assert.equal(b.listeners.length, 0);
+    assert.equal(b.display.isBlocked(), false);
+    assert.equal(b.send('keydown', 10009).stopped, false);
+    assert.deepEqual(seen, []);
+    b.display.block();
+    assert.equal(b.blockers().length, 1);
+});
+
+test('deactivate also removes the blocker', () => {
+    const b = loadBlocking();
+    b.display.activate();
+    b.display.block();
+    b.display.deactivate();
+    assert.equal(b.blockers().length, 0);
+    assert.equal(b.listeners.length, 0);
+    assert.equal(b.display.isBlocked(), false);
+});
+
+test('a second block replaces the key handler', () => {
+    const b = loadBlocking();
+    const seen = [];
+    b.display.block(function () { seen.push('first'); });
+    b.display.block(function () { seen.push('second'); });
+    b.send('keydown', 10009);
+    assert.deepEqual(seen, ['second']);
+});
+
+// The handler unblocks at once, as the player does; a held or repeated key must not reach the app.
+function handledBackThenUnblock(b, code, key) {
+    const seen = [];
+    b.display.block(function (kind) {
+        seen.push(kind);
+        b.display.unblock();
+    });
+    const ev = b.send('keydown', code, key);
+    assert.equal(ev.stopped, true);
+    return seen;
+}
+
+test('after a handled Back, a key guard swallows every key until that key is released', () => {
+    const b = loadBlocking();
+    const seen = handledBackThenUnblock(b, 10009);
+    assert.equal(b.blockers().length, 0);
+    assert.equal(b.ofTypes(POINTER_TYPES).length, 0);
+    assert.equal(b.ofTypes(KEY_TYPES).length, KEY_TYPES.length);
+    assert.equal(b.display.isBlocked(), false);
+    // Auto-repeat and a second press are swallowed and never reach the handler.
+    assert.equal(b.send('keydown', 10009).stopped, true);
+    assert.equal(b.send('keydown', 10182, 'Exit').stopped, true);
+    assert.equal(b.send('keydown', 40).stopped, true);
+    assert.equal(b.send('keyup', 40).stopped, true);
+    assert.equal(b.ofTypes(KEY_TYPES).length, KEY_TYPES.length);
+    const up = b.send('keyup', 10009);
+    assert.equal(up.stopped, true);
+    assert.equal(b.listeners.length, 0);
+    assert.equal(b.send('keydown', 10009).stopped, false);
+    assert.deepEqual(seen, ['back']);
+});
+
+test('a key guard keyed by name ends on the keyup of that name', () => {
+    const b = loadBlocking();
+    handledBackThenUnblock(b, 0, 'Back');
+    assert.equal(b.send('keyup', 0, 'Escape').stopped, true);
+    assert.equal(b.ofTypes(KEY_TYPES).length, KEY_TYPES.length);
+    b.send('keyup', 0, 'Back');
+    assert.equal(b.listeners.length, 0);
+});
+
+test('the key guard ends after 1500 ms without a keyup', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const b = loadBlocking();
+    handledBackThenUnblock(b, 10182, 'Exit');
+    t.mock.timers.tick(1499);
+    assert.equal(b.ofTypes(KEY_TYPES).length, KEY_TYPES.length);
+    t.mock.timers.tick(1);
+    assert.equal(b.listeners.length, 0);
+    assert.equal(b.send('keydown', 40).stopped, false);
+});
+
+test('a new block replaces the key guard', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const b = loadBlocking();
+    handledBackThenUnblock(b, 10009);
+    const seen = [];
+    b.display.block(function (kind) { seen.push(kind); });
+    assert.equal(b.blockers().length, 1);
+    b.send('keyup', 10009);
+    t.mock.timers.tick(1500);
+    assert.equal(b.display.isBlocked(), true);
+    assert.equal(b.ofTypes(KEY_TYPES).length, KEY_TYPES.length);
+    assert.equal(b.ofTypes(POINTER_TYPES).length, POINTER_TYPES.length);
+    b.send('keydown', 10009);
+    assert.deepEqual(seen, ['back']);
+    b.display.unblock();
+});

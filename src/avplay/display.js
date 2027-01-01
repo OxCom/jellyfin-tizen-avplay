@@ -8,6 +8,26 @@
     var active = false;
     var objectEl = null;
 
+    var BLOCKER_CLASS = 'avplay-blocker';
+    var BLOCKER_Z = '9999990';
+    var KEY_EVENTS = ['keydown', 'keyup', 'keypress'];
+    var POINTER_EVENTS = ['click', 'dblclick', 'mousedown', 'mouseup', 'mousemove', 'pointerdown',
+        'pointermove', 'pointerup', 'contextmenu'];
+    // Old WebKit reads an options object as capture true; newer ones honour passive false.
+    var NON_PASSIVE_EVENTS = ['touchstart', 'touchmove', 'touchend', 'wheel'];
+    var NON_PASSIVE = { capture: true, passive: false };
+    // What jellyfin-web's keyboardNavigation.js treats as Back, plus Backspace and MediaStop (413),
+    // which the owner wants to stop the playback too.
+    var BACK_CODES = [8, 27, 413, 461, 10009];
+    var BACK_NAMES = ['Backspace', 'Escape', 'Back', 'GoBack', 'MediaStop'];
+    var EXIT_CODE = 10182;
+    var GUARD_MS = 1500;
+    var blocked = false;
+    var blockerEl = null;
+    var blockHandler = null;
+    var keysOn = false;
+    var guard = null;
+
     function root() {
         return window.document.documentElement;
     }
@@ -70,7 +90,159 @@
         }
     }
 
+    function keyKind(e) {
+        var code = e.keyCode;
+        var key = e.key;
+        if (BACK_CODES.indexOf(code) >= 0 || BACK_NAMES.indexOf(key) >= 0) {
+            return 'back';
+        }
+        if (code === EXIT_CODE || key === 'Exit') {
+            return 'exit';
+        }
+        return null;
+    }
+
+    function swallow(e) {
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') {
+            e.stopImmediatePropagation();
+        }
+        e.preventDefault();
+    }
+
+    function sameKey(e, g) {
+        if (g.code) {
+            return e.keyCode === g.code;
+        }
+        return e.key === g.key;
+    }
+
+    // A key pressed while AVPlay starts can start a second action and crash the app, so every
+    // key is swallowed. Back and Exit go to the owner's handler, or on to the app without one.
+    function onBlockedKey(e) {
+        if (!blocked) {
+            onGuardKey(e);
+            return;
+        }
+        var kind = keyKind(e);
+        var handler = blockHandler;
+        if (kind && typeof handler !== 'function') {
+            return;
+        }
+        swallow(e);
+        if (kind && e.type === 'keydown') {
+            startGuard(e);
+            handler(kind);
+        }
+    }
+
+    // The handler unblocks at once, so the guard keeps auto-repeat and a second press of the key
+    // from reaching jellyfin-web's Back or Exit until the key is released.
+    function onGuardKey(e) {
+        swallow(e);
+        if (guard && e.type === 'keyup' && sameKey(e, guard)) {
+            endGuard();
+        }
+    }
+
+    function startGuard(e) {
+        endGuard();
+        guard = {
+            code: e.keyCode || 0,
+            key: e.key || '',
+            timer: window.setTimeout(endGuard, GUARD_MS)
+        };
+    }
+
+    function endGuard() {
+        if (guard) {
+            window.clearTimeout(guard.timer);
+        }
+        guard = null;
+        if (!blocked) {
+            setKeyListeners(false);
+        }
+    }
+
+    // Window capture runs before every document and element listener, jellyfin-web's included.
+    function setKeyListeners(on) {
+        if (on === keysOn) {
+            return;
+        }
+        keysOn = on;
+        for (var i = 0; i < KEY_EVENTS.length; i++) {
+            if (on) {
+                window.addEventListener(KEY_EVENTS[i], onBlockedKey, true);
+                continue;
+            }
+            window.removeEventListener(KEY_EVENTS[i], onBlockedKey, true);
+        }
+    }
+
+    function setPointerListeners(on) {
+        var method = on ? 'addEventListener' : 'removeEventListener';
+        var i;
+        for (i = 0; i < POINTER_EVENTS.length; i++) {
+            window[method](POINTER_EVENTS[i], swallow, true);
+        }
+        for (i = 0; i < NON_PASSIVE_EVENTS.length; i++) {
+            window[method](NON_PASSIVE_EVENTS[i], swallow, on ? NON_PASSIVE : true);
+        }
+    }
+
+    // Below jellyfin-web's loading spinner (.docspinner, z-index 9999999) and above its dialogs.
+    function block(handler) {
+        var doc = window.document;
+        blockHandler = handler || null;
+        if (guard) {
+            window.clearTimeout(guard.timer);
+            guard = null;
+        }
+        if (blocked) {
+            return;
+        }
+        blocked = true;
+        if (doc.body) {
+            var el = doc.createElement('div');
+            el.className = BLOCKER_CLASS;
+            el.style.position = 'fixed';
+            el.style.left = '0';
+            el.style.top = '0';
+            el.style.width = '100%';
+            el.style.height = '100%';
+            el.style.zIndex = BLOCKER_Z;
+            el.style.background = 'rgba(0, 0, 0, 0.6)';
+            el.style.pointerEvents = 'auto';
+            doc.body.appendChild(el);
+            blockerEl = el;
+        }
+        setKeyListeners(true);
+        setPointerListeners(true);
+    }
+
+    // A running key guard keeps the key listeners until it ends.
+    function unblock() {
+        blockHandler = null;
+        if (!blocked) {
+            return;
+        }
+        blocked = false;
+        setPointerListeners(false);
+        if (!guard) {
+            setKeyListeners(false);
+        }
+        if (blockerEl && blockerEl.parentNode) {
+            blockerEl.parentNode.removeChild(blockerEl);
+        }
+        blockerEl = null;
+    }
+
+    function isBlocked() {
+        return blocked;
+    }
+
     function deactivate() {
+        unblock();
         removeObject();
         root().classList.remove(ACTIVE_CLASS);
         active = false;
@@ -84,6 +256,9 @@
         activate: activate,
         reveal: reveal,
         deactivate: deactivate,
-        isActive: isActive
+        isActive: isActive,
+        block: block,
+        unblock: unblock,
+        isBlocked: isBlocked
     };
 })(window);

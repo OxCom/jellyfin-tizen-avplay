@@ -1,6 +1,7 @@
 [
   "core/log.js",
   "core/diagnostics.js",
+  "core/images.js",
   "core/time.js",
   "core/profile.js",
   "core/settings.js",
@@ -13,5 +14,7 @@
   "avplay/subtitles.css",
   "avplay/player.js",
   "ui/clientSettings.js",
-  "ui/clientSettings.css"
+  "ui/clientSettings.css",
+  "ui/tvDefaults.js",
+  "ui/tv.css"
 ]
