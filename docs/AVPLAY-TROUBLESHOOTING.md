@@ -3,6 +3,13 @@
 How an AVPlay start works, how it fails, and how to read the diagnostics on a TV. Logging
 and `tvjs` setup are in [DEBUGGING.md](DEBUGGING.md).
 
+On Tizen 2.x the plugin asks the server for a progressive TS transcode (`stream.ts`), not HLS:
+AVPlay on a UE48JU6050 never finished preparing Jellyfin HLS. So on those TVs the path of
+`snapshot().stream.url` ends in `stream.ts` (before the query), not `.m3u8`, when the item is
+transcoded. If it still shows `.m3u8` or `/tvhls/`, something between the app and Jellyfin
+rewrote the device profile. The version comes from the user agent's `Tizen <major>` token;
+a user agent without one keeps HLS.
+
 ## Startup lifecycle
 
 One Play in jellyfin-web runs these steps. Each step is a line in the diagnostics timeline.

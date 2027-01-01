@@ -12,6 +12,42 @@ All scripts read `.env` (see [TESTING.md](TESTING.md)) and connect to `TV_ADDRES
 The `logs.ps1` filter matches every tag that starts with `AVPlay` plus `[Settings]`, and keeps
 `ConsoleMessage` lines. `events()` returns all tags, including any the filter drops.
 
+## Manual debug session
+
+Without the scripts, in PowerShell. Replace the TV address and the app id with your own:
+
+```powershell
+$sdb = 'C:\tizen-studio\tools\sdb.exe'
+$tv = '192.168.44.215:26101'
+& $sdb connect $tv
+& $sdb -s $tv shell 0 debug JfAVPlay01.JellyfinAVPlay 300
+& $sdb -s $tv forward tcp:7011 tcp:7011
+```
+
+`shell 0 debug` restarts the app in debug mode and prints the inspector port. The forward above
+assumes that port is 7011; if the output names another, forward that one to local 7011.
+
+## tvjs
+
+`tvjs` evaluates one JavaScript expression in the running app through the forwarded inspector
+port and prints the result. Add it to your PowerShell profile. It needs Node.js and the `ws`
+package (`npm install` in this repo provides it).
+
+```powershell
+function tvjs {
+  param([string]$Expression, [int]$TimeoutMs = 2000)
+  node -e "const W=require('ws');const ms=Number(process.argv[2])||2000;const w=new W('ws://127.0.0.1:7011/devtools/page/1');const t=setTimeout(()=>{console.error('tvjs: no answer in '+ms+' ms');process.exit(1)},ms);w.on('open',()=>w.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression:process.argv[1],returnByValue:true,awaitPromise:true}})));w.on('message',d=>{const m=JSON.parse(d);if(m.id!==1)return;clearTimeout(t);const r=m.result||{};if(r.exceptionDetails||r.wasThrown||!r.result){const x=r.exceptionDetails||{};console.error('tvjs: exception: '+((r.result&&r.result.description)||x.text||JSON.stringify(m)));process.exit(1)}const v=r.result.value;if(typeof v==='string')console.log(v);else if(v===undefined)console.log(r.result.description||r.result.type);else console.log(JSON.stringify(v,null,2));process.exit(0)});w.on('error',e=>{console.error('tvjs: '+e.message);process.exit(1)})" $Expression $TimeoutMs
+}
+```
+
+`tvjs "<expression>" [timeoutMs]`. It exits as soon as the answer arrives, or after the timeout
+(2 s by default) with `tvjs: no answer in <n> ms`. Strings print as-is, so text with line
+breaks stays readable; other values print as indented JSON. An exception prints one line,
+`tvjs: exception: <message>`, and exits with code 1. A Promise is awaited up to the timeout,
+so a slow one needs a larger value, for example `tvjs "JellyfinTizen.diagnostics.probe()" 40000`.
+The page answers late while it loads or while AVPlay saturates the network, so give such
+calls 10000 or more. Run it from the repo folder so `require('ws')` finds the package.
+
 ## Debug logging
 
 Logging is off by default. `warn` and `error` lines are always written. `debug` and `info` lines

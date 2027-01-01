@@ -451,12 +451,51 @@ test('engine registers avplay at load', async (t) => {
     assert.equal(s.ctx.JellyfinTizen.engine.selected(), 'avplay');
 });
 
-test('getDeviceProfile applies the resolved preset to the appHost profile', async (t) => {
+test('getDeviceProfile applies the resolved preset to the appHost profile, progressive on Tizen 2', async (t) => {
     const s = await setup(t);
     const base = JSON.parse(fs.readFileSync('tests/fixtures/profile-12.4.json', 'utf8'));
-    const expected = s.ctx.JellyfinTizen.profile.apply(base, 'legacy');
+    const expected = s.ctx.JellyfinTizen.profile.apply(base, 'legacy', { progressive: true });
     const actual = await s.player.getDeviceProfile({ Id: 'item1' }, {});
     assert.deepEqual(JSON.parse(JSON.stringify(actual)), JSON.parse(JSON.stringify(expected)));
+});
+
+function videoTranscoding(profile) {
+    return JSON.parse(JSON.stringify(profile.TranscodingProfiles.filter((p) => p.Type === 'Video')));
+}
+
+test('Tizen 2 transcodes to progressive TS even with the modern preset', async (t) => {
+    const s = await setup(t);
+    s.ctx.JellyfinTizen.settings.set({ preset: 'modern' });
+    const out = await s.player.getDeviceProfile({ Id: 'item1' }, {});
+    assert.deepEqual(videoTranscoding(out).map((p) => p.Protocol), ['http']);
+});
+
+test('Tizen 3 and later keep HLS transcoding', async (t) => {
+    const s = await setup(t, { userAgent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 3.0) AppleWebKit/538.1' });
+    const out = await s.player.getDeviceProfile({ Id: 'item1' }, {});
+    assert.ok(videoTranscoding(out).length > 0);
+    assert.ok(videoTranscoding(out).every((p) => p.Protocol === 'hls'));
+});
+
+for (const [ua, protocol] of [
+    ['Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4) AppleWebKit/538.1', 'http'],
+    ['Mozilla/5.0 (SMART-TV; Linux; Tizen 1.0) AppleWebKit/538.1', 'http'],
+    ['Mozilla/5.0 (SMART-TV; Linux; Tizen 10.0) AppleWebKit/537.36', 'hls'],
+    ['Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) AppleWebKit/537.36', 'hls']
+]) {
+    test('user agent "' + ua + '" transcodes with ' + protocol, async (t) => {
+        const s = await setup(t, { userAgent: ua });
+        s.ctx.JellyfinTizen.settings.set({ preset: 'legacy' });
+        const out = await s.player.getDeviceProfile({ Id: 'item1' }, {});
+        assert.deepEqual(videoTranscoding(out).map((p) => p.Protocol), [protocol]);
+    });
+}
+
+test('a user agent without a Tizen version keeps HLS transcoding', async (t) => {
+    const s = await setup(t, { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' });
+    s.ctx.JellyfinTizen.settings.set({ preset: 'legacy' });
+    const out = await s.player.getDeviceProfile({ Id: 'item1' }, {});
+    assert.deepEqual(videoTranscoding(out).map((p) => p.Protocol), ['hls']);
 });
 
 test('volume and mute are stored', async (t) => {

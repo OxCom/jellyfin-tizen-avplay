@@ -80,6 +80,59 @@ for (const [preset, bitrate] of [['legacy', 12000000], ['compat', 8000000]]) {
     });
 }
 
+const PROGRESSIVE = {
+    Container: 'ts', Type: 'Video', VideoCodec: 'h264', AudioCodec: 'aac', Context: 'Streaming',
+    Protocol: 'http', MaxAudioChannels: '2'
+};
+const runProgressive = (preset) => JSON.parse(JSON.stringify(
+    profile.apply(JSON.parse(JSON.stringify(fixture)), preset, { progressive: true })
+));
+
+for (const preset of ['legacy', 'compat', 'modern']) {
+    test(preset + ' with progressive has one progressive ts video transcoding profile and keeps audio ones', () => {
+        const out = runProgressive(preset);
+        assert.deepEqual(out.TranscodingProfiles.filter((t) => t.Type === 'Video'), [PROGRESSIVE]);
+        assert.deepEqual(
+            out.TranscodingProfiles.filter((t) => t.Type !== 'Video'),
+            fixture.TranscodingProfiles.filter((t) => t.Type !== 'Video')
+        );
+    });
+}
+
+test('progressive off, or no options, gives the same result as before', () => {
+    for (const preset of ['legacy', 'compat', 'modern']) {
+        const base = run(preset);
+        const off = JSON.parse(JSON.stringify(profile.apply(JSON.parse(JSON.stringify(fixture)), preset, { progressive: false })));
+        const empty = JSON.parse(JSON.stringify(profile.apply(JSON.parse(JSON.stringify(fixture)), preset, {})));
+        assert.deepEqual(off, base);
+        assert.deepEqual(empty, base);
+    }
+});
+
+test('progressive does not mutate its input', () => {
+    const input = JSON.parse(JSON.stringify(fixture));
+    const before = JSON.stringify(input);
+    profile.apply(input, 'legacy', { progressive: true });
+    assert.equal(JSON.stringify(input), before);
+});
+
+test('progressive changes only the transcoding profiles', () => {
+    for (const preset of ['legacy', 'compat', 'modern']) {
+        const a = run(preset);
+        const b = runProgressive(preset);
+        delete a.TranscodingProfiles;
+        delete b.TranscodingProfiles;
+        assert.deepEqual(b, a);
+    }
+});
+
+test('a profile without video transcoding gets the progressive one', () => {
+    const input = JSON.parse(JSON.stringify(fixture));
+    input.TranscodingProfiles = input.TranscodingProfiles.filter((t) => t.Type !== 'Video');
+    const out = JSON.parse(JSON.stringify(profile.apply(input, 'modern', { progressive: true })));
+    assert.deepEqual(out.TranscodingProfiles.filter((t) => t.Type === 'Video'), [PROGRESSIVE]);
+});
+
 test('modern leaves everything but subtitles unchanged', () => {
     const out = run('modern');
     assert.equal(out.DirectPlayProfiles.length, fixture.DirectPlayProfiles.length);

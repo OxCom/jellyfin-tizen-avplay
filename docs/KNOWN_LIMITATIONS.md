@@ -14,8 +14,13 @@
 - **No HLS direct-play entry on the Legacy and Compatibility presets.** Those presets drop
   jellyfin-web's HLS direct-play entry, so remote HLS sources probably go through the server. Not
   confirmed on a TV.
-- **20 second first-frame timeout.** If AVPlay reports no playback time within 20 s of `play`, the
-  start counts as failed. A very slow source can trip it.
+- **Startup timeouts.** `prepareAsync` and the first frame each fail after 20 s without buffering
+  activity, and after 60 s in any case. A source slower than that fails the start.
+- **Tizen 2.x transcodes to progressive TS, not HLS.** On a UE48JU6050 AVPlay never finished
+  preparing Jellyfin HLS, while progressive TS played. On Tizen 2.x every preset therefore asks for
+  `Protocol: http`, `Container: ts`. A seek, an audio track change or a subtitle change restarts
+  the transcode on the server, so it takes a few seconds. A server-side proxy that rewrites the
+  device profile back to HLS defeats this.
 
 ## Fallback
 
@@ -24,9 +29,11 @@
   `showPlaybackInfoErrorMessage` after destroying the player) shows its PlaybackError dialog before
   the HTML5 retry starts. The player cannot suppress it. Read in the jellyfin-web source; not
   confirmed on a TV.
-- **Up to about 2 minutes before the HTML5 retry.** A timeout-type failure (a source that never
-  prepares or never shows a frame) is tried 3 times, each attempt taking up to about 50 s (20 s
-  prepare, 10 s start seek, 20 s first frame), before the fallback starts.
+- **Up to about 2 minutes before the HTML5 retry.** One attempt can take up to 130 s: 60 s
+  prepare, 10 s start seek and 60 s first frame, all with steady buffering; without buffering it
+  is about 50 s. When a transcode that re-encoded the video (URL with `AllowVideoStreamCopy=false`
+  or a `TranscodeReasons` value containing `Video`) failed with a timeout, jellyfin-web's retries
+  of that item are skipped. Otherwise it tries up to 3 times before the fallback starts.
 - **The HTML5 retry plays the item alone.** The queue, the chosen audio track and the chosen
   subtitle track are not carried over to the replay.
 

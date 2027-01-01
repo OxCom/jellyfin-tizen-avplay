@@ -131,6 +131,13 @@
         return ns.settings.resolvePreset(ns.settings.get().preset, userAgent());
     }
 
+    // Tizen 2.x AVPlay does not finish preparing Jellyfin HLS (profile.js has the details), so
+    // those TVs get progressive TS whatever the preset. An unknown version keeps HLS.
+    function wantsProgressive() {
+        var match = /Tizen (\d+)/.exec(String(userAgent() || ''));
+        return !!match && parseInt(match[1], 10) < 3;
+    }
+
     function findStream(source, index) {
         var list = source && source.MediaStreams;
         if (!list || typeof list.length !== 'number') {
@@ -320,7 +327,7 @@
         diag()[during ? 'mark' : 'begin']('device profile requested', { retry: !!(options && options.isRetry) });
         return Promise.resolve(host.getDeviceProfile(item, options)).then(function (base) {
             var preset = resolvedPreset();
-            var profile = ns.profile.apply(base, preset);
+            var profile = ns.profile.apply(base, preset, { progressive: wantsProgressive() });
             // The audio mapping must expect the same codecs the server was told are playable.
             self._profile = profile;
             self._preset = preset;

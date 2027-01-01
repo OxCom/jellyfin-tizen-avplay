@@ -98,7 +98,23 @@
         };
     }
 
-    function restrictTranscoding(list) {
+    // On a UE48JU6050 (Tizen 2.3) AVPlay never finished prepareAsync for Jellyfin HLS, with or
+    // without a proxy, while a progressive TS transcode played at once. A seek in it restarts the
+    // transcode: jellyfin-web's playbackManager does that when the player's seekable() is false.
+    function progressiveTranscodingProfile() {
+        return {
+            Container: 'ts',
+            Type: 'Video',
+            VideoCodec: 'h264',
+            AudioCodec: 'aac',
+            Context: 'Streaming',
+            Protocol: 'http',
+            MaxAudioChannels: '2'
+        };
+    }
+
+    // The first Video entry is replaced in place; further Video entries are dropped.
+    function restrictTranscoding(list, make) {
         var out = [];
         var placed = false;
         var i;
@@ -107,11 +123,11 @@
                 out.push(list[i]);
             } else if (!placed) {
                 placed = true;
-                out.push(legacyTranscodingProfile());
+                out.push(make());
             }
         }
         if (!placed) {
-            out.push(legacyTranscodingProfile());
+            out.push(make());
         }
         return out;
     }
@@ -153,16 +169,23 @@
         return JSON.parse(JSON.stringify(value));
     }
 
-    function apply(profile, preset) {
+    // options.progressive swaps the video transcoding for progressive TS, whatever the preset.
+    function apply(profile, preset, options) {
         var out = clone(profile);
         var cap = MAX_BITRATE[preset];
+        var progressive = !!(options && options.progressive);
 
         if (preset !== 'legacy' && preset !== 'compat' && preset !== 'modern') {
             throw new Error('Unknown preset: ' + preset);
         }
 
+        if (progressive) {
+            out.TranscodingProfiles = restrictTranscoding(out.TranscodingProfiles, progressiveTranscodingProfile);
+        } else if (preset === 'legacy' || preset === 'compat') {
+            out.TranscodingProfiles = restrictTranscoding(out.TranscodingProfiles, legacyTranscodingProfile);
+        }
+
         if (preset === 'legacy' || preset === 'compat') {
-            out.TranscodingProfiles = restrictTranscoding(out.TranscodingProfiles);
             out.DirectPlayProfiles = restrictDirectPlay(out.DirectPlayProfiles);
             out.CodecProfiles = restrictCodecProfiles(out.CodecProfiles, cap);
             out.MaxStreamingBitrate = typeof out.MaxStreamingBitrate === 'number'
