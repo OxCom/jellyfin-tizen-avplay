@@ -79,6 +79,8 @@
         // The wait after the last native close; open() runs its native open only after it ends.
         this._cooldown = null;
         this._abortWait = null;
+        // Depth of native listener callbacks running now; close() defers its native call then.
+        this._inCallback = 0;
     }
 
     AvplaySession.prototype.generation = function () {
@@ -157,8 +159,10 @@
     AvplaySession.prototype._tryCall = function (name) {
         try {
             this._call(name);
+            return true;
         } catch (e) {
             log().warn(TAG, name + ' failed during teardown', { error: e && e.name });
+            return false;
         }
     };
 
@@ -166,15 +170,32 @@
     // and the session always ends usable for the next open.
     // The native state is not trusted here: AVPlay can read NONE while it still holds a stream
     // (after suspend or a native error). Only a session closed since its last open skips.
+    // A failed close leaves the session tracked open, so the next teardown tries again.
     AvplaySession.prototype._teardown = function () {
         this._prepareRunning = null;
         if (this._tracked === 'NONE') {
             return false;
         }
         this._tryCall('stop');
-        this._tryCall('close');
+        if (!this._tryCall('close')) {
+            return false;
+        }
         this._tracked = 'NONE';
         return true;
+    };
+
+    // Resolves whether a native close succeeded. Any attempt starts the wait before the next
+    // open, longer when it cut off an unfinished prepareAsync.
+    AvplaySession.prototype._closeNative = function () {
+        if (this._tracked === 'NONE') {
+            this._prepareRunning = null;
+            return false;
+        }
+        var aborted = !!this._prepareRunning;
+        var closed = this._teardown();
+        this._startCooldown(aborted ? OPEN_AFTER_ABORTED_PREPARE_MS : OPEN_AFTER_CLOSE_MS);
+        log().info(TAG, closed ? 'closed' : 'close failed', { generation: this._gen, abortedPrepare: aborted });
+        return closed;
     };
 
     AvplaySession.prototype._startCooldown = function (ms) {
@@ -269,7 +290,12 @@
                 if (typeof listener[key] !== 'function') {
                     return undefined;
                 }
-                return listener[key].apply(listener, arguments);
+                self._inCallback++;
+                try {
+                    return listener[key].apply(listener, arguments);
+                } finally {
+                    self._inCallback--;
+                }
             };
         }
         for (var key in listener) {
@@ -285,10 +311,19 @@
         self._invalidate();
         var gen = self._gen;
         return self._enqueue(function () {
+            // An open over a session still open (playbackManager's changeStream plays without a
+            // stop) closes it here and then waits like any open after a close.
+            self._closeNative();
             return self._afterCooldown(function () {
-                self._teardown();
                 log().info(TAG, 'open', { url: log().redactUrl(url), generation: gen });
-                self._call('open', [url]);
+                try {
+                    self._call('open', [url]);
+                } catch (e) {
+                    // Best effort: a partly allocated native player must not survive a failed open.
+                    self._tryCall('close');
+                    self._tracked = 'NONE';
+                    throw e;
+                }
                 self._call('setListener', [self._wrapListener(listener || {}, gen)]);
             });
         });
@@ -408,10 +443,16 @@
         });
     };
 
+    // A session closed meanwhile (after an error) has nothing to restore; NONE alone is no proof,
+    // since the device may report it for a suspended player.
     AvplaySession.prototype.restore = function () {
         var self = this;
         return self._enqueue(function () {
+            if (self._tracked === 'NONE') {
+                return false;
+            }
             self._call('restore');
+            return true;
         });
     };
 
@@ -485,17 +526,22 @@
         });
     };
 
+    // Resolves true when a native close ran. Called from inside a native listener callback, the
+    // close runs on the next tick: AVPlay must not be closed from its own callback.
     AvplaySession.prototype.close = function () {
         var self = this;
         self._invalidate();
+        if (self._inCallback > 0) {
+            return self._enqueue(function () {
+                return new Promise(function (resolve) {
+                    window.setTimeout(function () {
+                        resolve(self._closeNative());
+                    }, 0);
+                });
+            }, true);
+        }
         return self._enqueue(function () {
-            var aborted = !!self._prepareRunning;
-            if (!self._teardown()) {
-                return false;
-            }
-            log().info(TAG, 'closed', { generation: self._gen, abortedPrepare: aborted });
-            self._startCooldown(aborted ? OPEN_AFTER_ABORTED_PREPARE_MS : OPEN_AFTER_CLOSE_MS);
-            return true;
+            return self._closeNative();
         }, true);
     };
 

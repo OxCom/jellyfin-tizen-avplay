@@ -80,15 +80,23 @@ that close has finished, while the page turns opaque and input is released at on
 starts before the old close finished keeps the object.
 
 After `playing`, every error the player raises also closes AVPlay on the next tick. That covers a
-native error, a stall, a failed restart and a refused early stream end. The timeline marks it
-`closed after error`. A later stop or destroy from playbackManager makes no second native close.
+native error, a stall, a failed restart, a failed restore and a refused early stream end. The
+timeline marks it `closed after error`. A later stop or destroy from playbackManager makes no
+second native close. A page shown again after such an error gets no native restore or resume.
 A stream restart closes the old stream at once, so the new stream opens on a closed player.
 
+A close requested inside a native callback, such as `onerror`, runs on the next tick. AVPlay is
+never closed from its own callback.
+
 A teardown calls `stop` and `close` even when `getState()` reads `NONE`. AVPlay can report `NONE`
-while it still holds a stream. Only a session already closed since its last open skips them.
+while it still holds a stream. Only a session already closed since its last open skips them. A
+native `close` that throws leaves the session open, so the next teardown tries again. A native
+`open` that throws is followed by a best-effort `close`.
 
 The next `open` waits 0.5 s after a native close. It waits 1.5 s when that close cut off an
-unfinished `prepareAsync`. Both values are device tuning, not yet measured on a TV:
+unfinished `prepareAsync`. This also holds for an open over a player still open, as
+playbackManager's stream change does without a stop: AVPlay closes first, then the wait runs.
+Both values are device tuning, not yet measured on a TV:
 `OPEN_AFTER_CLOSE_MS` and `OPEN_AFTER_ABORTED_PREPARE_MS` in `src/avplay/session.js`.
 
 After any playback error, and before the next play, check the release on the TV:

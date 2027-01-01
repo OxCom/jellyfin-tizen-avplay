@@ -684,6 +684,10 @@
             }
             window.clearTimeout(self._pollTimer);
             self._pollTimer = null;
+            // A closed AVPlay has nothing to restore or resume when the page shows again.
+            self._suspended = false;
+            self._suspendJob = null;
+            self._resumeOnShow = false;
             self._captureTime();
             var closed = getSession().close();
             // A restart may have closed AVPlay already; only a native close is marked.
@@ -2112,6 +2116,7 @@
         this._errorFired = true;
         this._lastError = type;
         this._trigger('error', [{ type: type }]);
+        this._closeAfterError();
     };
 
     // Same shape as jellyfin-web's HTML player categories (playerstats.js getStats).

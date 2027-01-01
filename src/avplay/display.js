@@ -9,6 +9,8 @@
     var objectEl = null;
     // Bumped by every activate, so a release queued by an older deactivate can tell it lost the object.
     var owner = 0;
+    // The owner whose object waits for an AVPlay close to settle; -1 when none does.
+    var pendingOwner = -1;
 
     var BLOCKER_CLASS = 'avplay-blocker';
     var BLOCKER_Z = '9999990';
@@ -77,6 +79,7 @@
     // The caller owns the AVPlay session, so it supplies the call that sets the display rect.
     // The page stays opaque until reveal: before the first frame there is no picture behind it.
     function activate(setRect) {
+        var before = owner;
         owner++;
         // An object still waiting for the old close is reused; the new owner keeps it.
         addObject();
@@ -84,7 +87,11 @@
             try {
                 setRect(0, 0, 1920, 1080);
             } catch (e) {
-                removeObject();
+                // Ownership goes back, so an older close still pending removes its object itself.
+                owner = before;
+                if (pendingOwner !== owner) {
+                    removeObject();
+                }
                 throw e;
             }
         }
@@ -256,11 +263,18 @@
         root().classList.remove(ACTIVE_CLASS);
         active = false;
         if (!closed || typeof closed.then !== 'function') {
-            removeObject();
+            // A close still pending for this owner removes the object when it settles.
+            if (pendingOwner !== owner) {
+                removeObject();
+            }
             return;
         }
         var mine = owner;
+        pendingOwner = mine;
         function release() {
+            if (pendingOwner === mine) {
+                pendingOwner = -1;
+            }
             if (mine === owner && !active) {
                 removeObject();
             }

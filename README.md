@@ -139,6 +139,14 @@ Copy `.env.example` to `.env` and fill in the values. `.env` is not committed. T
 
 `JELLYFIN_WEB_SRC` is the jellyfin-web clone (relative paths resolve against this repo). `JELLYFIN_WEB_DIR` keeps the upstream meaning (the built `dist/`) and is set by the scripts.
 
+### Lazy image observer cleanup
+
+jellyfin-web creates one `IntersectionObserver` per card list and never disconnects it. The TV runs the `intersection-observer` 0.12.2 polyfill. As far as we know, it keeps checking each observer's targets until `disconnect()`, even after their page is gone. The polyfill source has not been checked. `src/core/lazyCleanup.js` wraps the polyfill's `observe`, `unobserve` and `disconnect` on the first page event. After each page change it unobserves targets that left the document. It disconnects an observer only when the polyfill's own target list is readable and empty. Targets of hidden cached pages stay observed, so their images still load and unload as before. On a native `IntersectionObserver` the plugin does nothing.
+
+Observers created before the first page event are not tracked, so at most the first page leaks. Cards re-rendered within one page, such as refreshed home sections, are swept at the next page change. The polyfill marker (`THROTTLE_TIMEOUT` or `POLL_INTERVAL`) and the polyfill internals used here are unverified until the TV check below.
+
+To check it on the TV, open the inspector (`scripts/debug.ps1`) and change pages about 20 times. Then run `JellyfinTizen.lazyCleanup.stats()`. `observers` and `targets` should stay roughly flat while `swept` and `disconnected` grow. `installed: false` is normal before the first page change. After that, `installed: false` with `polyfill: true` means the cleanup disabled itself after an error. The log then has a `lazyCleanup` warning.
+
 ### Scripts
 
 Run the `.ps1` files with `powershell -ExecutionPolicy Bypass -File scripts\<name>.ps1` if your execution policy blocks scripts.

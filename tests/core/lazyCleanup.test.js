@@ -6,25 +6,35 @@ const FILES = ['src/core/log.js', 'src/core/lazyCleanup.js'];
 
 // A fresh class per test: the plugin wraps the prototype, so a shared one would carry
 // another context's wrappers. THROTTLE_TIMEOUT marks the intersection-observer polyfill.
-function makeObserverClass(marker) {
+// Like the polyfill, the target list is exposed as _observationTargets unless hideTargets.
+function makeObserverClass(marker, hideTargets) {
     function FakeObserver(callback) {
         this.callback = callback;
-        this.observed = [];
+        this.list = [];
         this.disconnects = 0;
     }
+    Object.defineProperty(FakeObserver.prototype, 'observed', {
+        get: function () { return this.list; },
+        set: function (v) { this.list = v; }
+    });
+    if (!hideTargets) {
+        Object.defineProperty(FakeObserver.prototype, '_observationTargets', {
+            get: function () { return this.list; }
+        });
+    }
     FakeObserver.prototype.observe = function (target) {
-        if (this.observed.indexOf(target) < 0) {
-            this.observed.push(target);
+        if (this.list.indexOf(target) < 0) {
+            this.list.push(target);
         }
     };
     FakeObserver.prototype.unobserve = function (target) {
-        const i = this.observed.indexOf(target);
+        const i = this.list.indexOf(target);
         if (i >= 0) {
-            this.observed.splice(i, 1);
+            this.list.splice(i, 1);
         }
     };
     FakeObserver.prototype.disconnect = function () {
-        this.observed = [];
+        this.list = [];
         this.disconnects++;
     };
     if (marker) {
@@ -276,4 +286,78 @@ test('stats start at zero', () => {
     t.fire('viewbeforeshow');
     assert.deepEqual(JSON.parse(JSON.stringify(stats(t))),
         { installed: true, polyfill: true, observers: 0, targets: 0, swept: 0, disconnected: 0 });
+});
+
+test('listens for viewbeforeshow and viewshow in the capture phase', () => {
+    const t = setup();
+    const view = t.document.listeners.filter(function (l) {
+        return l.type === 'viewbeforeshow' || l.type === 'viewshow';
+    });
+    assert.deepEqual(view.map(function (l) { return [l.type, l.capture]; }),
+        [['viewbeforeshow', true], ['viewshow', true]]);
+});
+
+test('retries the install on the next view event when IntersectionObserver is missing', () => {
+    const t = setup({ observerClass: null });
+    t.fire('viewbeforeshow');
+    assert.equal(stats(t).installed, false);
+    t.ctx.IntersectionObserver = makeObserverClass('THROTTLE_TIMEOUT');
+    t.fire('viewshow');
+    assert.equal(stats(t).installed, true);
+    assert.equal(stats(t).polyfill, true);
+});
+
+test('a native IntersectionObserver ends the install attempts', () => {
+    const t = setup({ observerClass: makeObserverClass(null) });
+    t.fire('viewbeforeshow');
+    t.ctx.IntersectionObserver = makeObserverClass('THROTTLE_TIMEOUT');
+    t.fire('viewbeforeshow');
+    assert.equal(stats(t).installed, false);
+    assert.equal(stats(t).polyfill, false);
+});
+
+test('an empty record is not disconnected while the polyfill still holds untracked targets', () => {
+    const t = setup();
+    const IO = t.IO();
+    const io = new IO(function () {});
+    const early = t.node();
+    io.observe(early);
+    t.fire('viewbeforeshow');
+    const gone = t.node();
+    io.observe(gone);
+    t.detach(gone);
+    t.fire('viewshow');
+    t.flush();
+    assert.deepEqual(io.observed, [early]);
+    assert.equal(io.disconnects, 0);
+    const s = stats(t);
+    assert.deepEqual([s.observers, s.targets, s.swept, s.disconnected], [0, 0, 1, 0]);
+});
+
+test('an empty record with an empty polyfill target list is disconnected', () => {
+    const t = setup();
+    t.fire('viewbeforeshow');
+    const io = new (t.IO())(function () {});
+    const gone = t.node();
+    io.observe(gone);
+    t.detach(gone);
+    t.fire('viewshow');
+    t.flush();
+    assert.equal(io.disconnects, 1);
+    assert.deepEqual([stats(t).observers, stats(t).disconnected], [0, 1]);
+});
+
+test('without a readable polyfill target list the sweep only unobserves', () => {
+    const t = setup({ observerClass: makeObserverClass('THROTTLE_TIMEOUT', true) });
+    t.fire('viewbeforeshow');
+    const io = new (t.IO())(function () {});
+    const gone = t.node();
+    io.observe(gone);
+    t.detach(gone);
+    t.fire('viewshow');
+    t.flush();
+    assert.deepEqual(io.observed, []);
+    assert.equal(io.disconnects, 0);
+    const s = stats(t);
+    assert.deepEqual([s.observers, s.swept, s.disconnected], [0, 1, 0]);
 });

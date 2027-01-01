@@ -96,15 +96,19 @@
         return false;
     }
 
+    // Without any IntersectionObserver yet, the next view event tries again.
     function install() {
-        if (attempted) {
+        if (attempted || failed) {
             return;
         }
-        attempted = true;
         try {
             var IO = window.IntersectionObserver;
             var proto = IO && IO.prototype;
-            polyfill = !!proto && hasMarker(proto);
+            if (!proto) {
+                return;
+            }
+            attempted = true;
+            polyfill = hasMarker(proto);
             if (polyfill) {
                 original = {
                     observe: proto.observe,
@@ -122,6 +126,14 @@
         } catch (err) {
             fail(err);
         }
+    }
+
+    // An observer created before install may hold targets this plugin never saw. Disconnect
+    // only when the polyfill's own list is readable and empty; unobserving the last target
+    // already unregisters the observer in the polyfill, so this is a backstop.
+    function polyfillEmpty(observer) {
+        var list = observer._observationTargets;
+        return Array.isArray(list) && list.length === 0;
     }
 
     // Targets of hidden cached pages are still in the document and stay observed, so the
@@ -144,9 +156,11 @@
                     }
                 }
                 if (!record.targets.length) {
-                    original.disconnect.call(record.observer);
                     records.splice(i, 1);
-                    counts.disconnected++;
+                    if (polyfillEmpty(record.observer)) {
+                        original.disconnect.call(record.observer);
+                        counts.disconnected++;
+                    }
                 }
             }
         } catch (err) {
@@ -192,9 +206,10 @@
 
     // viewbeforeshow and viewshow bubble from each page (jellyfin-web viewManager). This script
     // runs before jellyfin-web's bundle installs the polyfill, so wrapping waits for the first page.
+    // Capture phase: install before the first page's own handlers call lazyChildren().
     if (window.document && typeof window.document.addEventListener === 'function') {
-        window.document.addEventListener('viewbeforeshow', onViewBeforeShow);
-        window.document.addEventListener('viewshow', onViewShow);
+        window.document.addEventListener('viewbeforeshow', onViewBeforeShow, true);
+        window.document.addEventListener('viewshow', onViewShow, true);
     }
 
     ns.lazyCleanup = {

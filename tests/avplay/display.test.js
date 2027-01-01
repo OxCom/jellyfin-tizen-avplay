@@ -103,6 +103,21 @@ test('a late release of the old object never removes the object of a new play', 
     assert.equal(objects(body).length, 0);
 });
 
+test('a failed activate over an object still awaiting its close leaves that object to the close', async () => {
+    const { display, body } = load('', { localStorage: createLocalStorage() });
+    display.activate();
+    const closedA = deferred();
+    display.deactivate(closedA.promise);
+    assert.throws(() => display.activate(() => { throw new Error('rect'); }));
+    assert.equal(objects(body).length, 1);
+    // The player's failure path deactivates without a close of its own.
+    display.deactivate();
+    assert.equal(objects(body).length, 1);
+    closedA.resolve();
+    await flushMicro();
+    assert.equal(objects(body).length, 0);
+});
+
 test('the toggle set to 0 keeps the avplayer object off', () => {
     const storage = createLocalStorage();
     storage.setItem('jellyfin-tizen-avplay-object', '0');

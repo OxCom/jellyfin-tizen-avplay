@@ -633,6 +633,8 @@ test('stream completion fires stopped once', async (t) => {
     await startPlayback(s);
     s.m.fire('onstreamcompleted');
     await settle();
+    // The stop inside the callback closes AVPlay on the next tick.
+    t.mock.timers.tick(0);
     await s.player.stop();
     assert.equal(fired(s, 'stopped').length, 1);
     assert.equal(count(s.m, 'close'), 1);
@@ -730,6 +732,8 @@ test('a fullscreen play that supersedes a startup shows the indicator after the 
     t.mock.timers.tick(0);
     assert.deepEqual(order, ['hide', 'show']);
     await settle();
+    // B closes A, whose prepare was running, and opens 1500 ms later.
+    await passCloseWait(s, 1);
     s.m.resolvePrepare();
     await settle();
     s.m.fire('oncurrentplaytime', 10);
@@ -741,10 +745,18 @@ test('a superseding play whose startup already ended does not show the indicator
     const s = await setup(t);
     s.player.play({ url: 'http://host/Videos/a/stream', fullscreen: true });
     await settle();
+    // B's open waits after closing A, so only a synchronous failure ends B before the
+    // indicator timer runs.
+    const display = s.ctx.JellyfinTizen.avplayDisplay;
+    const activate = display.activate;
+    display.activate = function () {
+        const e = new Error('no display');
+        e.name = 'UnknownError';
+        throw e;
+    };
     const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream', fullscreen: true }));
-    await settle();
-    s.m.rejectPrepare({ name: 'PLAYER_ERROR_NOT_SUPPORTED_FILE' });
-    await b;
+    display.activate = activate;
+    assert.equal((await b).ok, false);
     t.mock.timers.tick(0);
     assert.equal(s.deps.loadingShown, 0);
 });
@@ -785,6 +797,7 @@ test('first frame timer of a superseded play does not fail the next one', async 
     t.mock.timers.tick(15000);
     const b = outcome(s.player.play({ url: 'http://host/Videos/b/stream' }));
     await settle();
+    await passCloseWait(s, 1);
     s.m.resolvePrepare();
     await settle();
     t.mock.timers.tick(6000);
@@ -845,6 +858,8 @@ test('error after playing runs stop handling once', async (t) => {
     });
     s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
     await settle();
+    // The destroy inside the callback closes AVPlay on the next tick.
+    t.mock.timers.tick(0);
     s.player.destroy();
     await s.player.stop();
     assert.equal(stopHandling, 1);
@@ -1855,6 +1870,90 @@ test('a failed restore fires one error so playbackManager can recover', async (t
     assert.equal(fired(s, 'error').length, 1);
 });
 
+test('an error while suspended closes AVPlay and the visible page makes no native restore', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    assert.equal(count(s.m, 'suspend'), 1);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(s.player._suspended, false);
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'restore'), 0);
+    assert.equal(fired(s, 'error').length, 1);
+});
+
+test('an error while paused for hiding does not resume the closed AVPlay on visible', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    nativeThrows(s, 'suspend');
+    setHidden(s, true);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    t.mock.timers.tick(0);
+    await settle();
+    const plays = count(s.m, 'play');
+    setHidden(s, false);
+    await settle();
+    assert.equal(count(s.m, 'play'), plays);
+    const errors = s.ctx.JellyfinTizen.diagnostics.errors().map((e) => e.event);
+    assert.equal(errors.indexOf('unpause failed'), -1);
+});
+
+test('a failed restore closes AVPlay on the next tick', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    nativeThrows(s, 'restore');
+    setHidden(s, false);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(avplayObjects(s).length, 0);
+    await s.player.destroy();
+    assert.equal(count(s.m, 'close'), 1);
+});
+
+test('a play after a stop opens AVPlay exactly 500 ms after the native close', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    await s.player.stop();
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }).then(null, () => {});
+    await settle();
+    assert.equal(count(s.m, 'open'), 1);
+    t.mock.timers.tick(499);
+    await settle();
+    assert.equal(count(s.m, 'open'), 1);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(count(s.m, 'open'), 2);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a play after a stop during prepare opens AVPlay exactly 1500 ms after the native close', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }).then(null, () => {});
+    await settle();
+    await s.player.stop();
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }).then(null, () => {});
+    await settle();
+    t.mock.timers.tick(1499);
+    await settle();
+    assert.equal(count(s.m, 'open'), 1);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(count(s.m, 'open'), 2);
+    assert.deepEqual(s.m.illegal, []);
+});
+
 test('a restore dropped by stop fires no error', async (t) => {
     const s = await setup(t);
     await startPlayback(s);
@@ -2567,6 +2666,8 @@ test('a real play during a probe keeps its session; the probe ends without closi
     await settle();
     const p = outcome(s.player.play({ url: URL_SECRET, item: ITEM }));
     await settle();
+    // The play closes the probe's stream, whose prepare was running, then opens.
+    await passCloseWait(s, 1);
     s.m.resolvePrepare();
     await settle();
     s.m.fire('oncurrentplaytime', 10);
@@ -2954,6 +3055,9 @@ test('a restart closes the old stream at once and removes the avplayer object af
 test('a native error after the first frame closes AVPlay on the next tick and removes the object after it', async (t) => {
     const s = await setup(t);
     await startPlayback(s);
+    s.m.setCurrentTime(7000);
+    let stoppedAt = null;
+    s.deps.events.on(s.player, 'stopped', () => { stoppedAt = s.player.currentTime(); });
     const atClose = objectsAtClose(s);
     s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
     assert.equal(fired(s, 'error').length, 1);
@@ -2969,6 +3073,8 @@ test('a native error after the first frame closes AVPlay on the next tick and re
     assert.ok(events.indexOf('closed after error') >= 0);
     await s.player.stop();
     assert.equal(fired(s, 'stopped').length, 1);
+    // The position read just before the close is the one the stop reports.
+    assert.equal(stoppedAt, 7000);
     await s.player.destroy();
     assert.equal(count(s.m, 'close'), 1);
     assert.equal(fired(s, 'stopped').length, 1);
@@ -3148,6 +3254,9 @@ async function restartOnError(s) {
     await startPlayback(s, PROGRESSIVE);
     s.m.setCurrentTime(5000);
     s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    // A close from inside a native callback runs on the next tick.
+    s.t.mock.timers.tick(0);
     await settle();
     assert.equal(s.seeks.length, 1);
     assert.equal(s.seeks[0][0], RESTART_TICKS);
@@ -3520,6 +3629,9 @@ async function restartFullscreen(s) {
     assert.equal(isUnblocked(s), true);
     s.m.setCurrentTime(5000);
     s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    // A close from inside a native callback runs on the next tick.
+    s.t.mock.timers.tick(0);
     await settle();
     assert.equal(s.seeks.length, 1);
 }

@@ -31,14 +31,18 @@ async function openAndPrepare(s, listener) {
     await p;
 }
 
-test('drops callbacks from an older generation', async () => {
+test('drops callbacks from an older generation', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const s = setup();
     const seenA = [];
     const seenB = [];
     await s.session.open('http://host/a', { oncurrentplaytime(ms) { seenA.push(ms); } });
     const listenerA = s.m.calls.filter((c) => c[0] === 'setListener')[0][1][0];
     const genA = s.session.generation();
-    await s.session.open('http://host/b', { oncurrentplaytime(ms) { seenB.push(ms); } });
+    const openedB = s.session.open('http://host/b', { oncurrentplaytime(ms) { seenB.push(ms); } });
+    await flush();
+    t.mock.timers.tick(500);
+    await openedB;
     assert.ok(s.session.generation() > genA);
 
     listenerA.oncurrentplaytime(1000);
@@ -57,11 +61,16 @@ test('open sets the listener in IDLE, right after open', async () => {
     assert.equal(s.session.state(), 'IDLE');
 });
 
-test('open over a playing session stops and closes it first', async () => {
+test('open over a playing session stops and closes it first, then waits before the native open', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const s = setup();
     await openAndPrepare(s);
     await s.session.play();
-    await s.session.open('http://host/b', {});
+    const opened = s.session.open('http://host/b', {});
+    await flush();
+    assert.deepEqual(names(s.m).slice(-3), ['play', 'stop', 'close']);
+    t.mock.timers.tick(500);
+    await opened;
     assert.deepEqual(names(s.m).slice(-5), ['play', 'stop', 'close', 'open', 'setListener']);
     assert.deepEqual(s.m.illegal, []);
 });
@@ -272,6 +281,103 @@ test('a close during the wait after a close drops the waiting open', async (t) =
     assert.equal(names(s.m).filter((n) => n === 'close').length, 1);
 });
 
+test('an open over a session with a running prepare closes at once and opens 1500 ms later', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    const opens = () => names(s.m).filter((n) => n === 'open').length;
+    await s.session.open('http://host/a', {});
+    const prep = outcome(s.session.prepare());
+    await flush();
+    s.session.open('http://host/b', {});
+    assert.deepEqual(await prep, { ok: false, name: 'AbortError' });
+    await flush();
+    assert.deepEqual(names(s.m).slice(-2), ['stop', 'close']);
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(1499);
+    await flush();
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(opens(), 2);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('an open over a playing session closes at once and opens 500 ms later', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    const opens = () => names(s.m).filter((n) => n === 'open').length;
+    await openAndPrepare(s);
+    await s.session.play();
+    s.session.open('http://host/b', {});
+    await flush();
+    assert.deepEqual(names(s.m).slice(-2), ['stop', 'close']);
+    t.mock.timers.tick(499);
+    await flush();
+    assert.equal(opens(), 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(opens(), 2);
+});
+
+test('a failed native close keeps the session open, so a later close tries again', async () => {
+    const s = setup();
+    await s.session.open('http://host/a', {});
+    const real = s.m.api.close;
+    let throwsLeft = 1;
+    s.m.api.close = function () {
+        if (throwsLeft > 0) {
+            throwsLeft--;
+            const e = new Error('close failed');
+            e.name = 'UnknownError';
+            throw e;
+        }
+        return real.apply(this, arguments);
+    };
+    assert.equal(await s.session.close(), false);
+    assert.equal(await s.session.close(), true);
+    assert.equal(names(s.m).filter((n) => n === 'close').length, 1);
+    assert.equal(s.session.state(), 'NONE');
+});
+
+test('restore on a closed session resolves false without a native call', async () => {
+    const s = setup();
+    await openAndPrepare(s);
+    await s.session.play();
+    await s.session.suspend();
+    await s.session.close();
+    assert.equal(await s.session.restore(), false);
+    assert.equal(names(s.m).indexOf('restore'), -1);
+});
+
+test('a close from inside a listener callback runs the native close on the next tick', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    let closed = null;
+    await s.session.open('http://host/a', {
+        onerror() { closed = s.session.close(); }
+    });
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await flush();
+    assert.equal(names(s.m).indexOf('close'), -1);
+    t.mock.timers.tick(0);
+    assert.equal(await closed, true);
+    assert.deepEqual(names(s.m).slice(-2), ['stop', 'close']);
+});
+
+test('a native open that throws is followed by a best-effort close and leaves the session closed', async () => {
+    const s = setup();
+    s.m.api.open = function () {
+        s.m.calls.push(['open', []]);
+        const e = new Error('open failed');
+        e.name = 'UnknownError';
+        throw e;
+    };
+    assert.deepEqual(await outcome(s.session.open('http://host/a', {})), { ok: false, name: 'UnknownError' });
+    assert.deepEqual(names(s.m), ['open', 'close']);
+    assert.equal(await s.session.close(), false);
+    assert.deepEqual(names(s.m), ['open', 'close']);
+});
+
 test('close does not wait for an unfinished prepare', async () => {
     const s = setup();
     await s.session.open('http://host/a', {});
@@ -382,12 +488,16 @@ test('close in the same tick as open and prepare never starts prepare', async (t
     assert.deepEqual(s.m.illegal, []);
 });
 
-test('a second open in the same tick prepares only the new item', async () => {
+test('a second open in the same tick prepares only the new item', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const s = setup();
     s.session.open('http://host/a', {});
     const prepA = outcome(s.session.prepare());
     s.session.open('http://host/b', {});
     const prepB = outcome(s.session.prepare());
+    await flush();
+    // Opening B closes A first, so B opens OPEN_AFTER_CLOSE_MS later.
+    t.mock.timers.tick(500);
     await flush();
     assert.deepEqual(await prepA, { ok: false, name: 'AbortError' });
     assert.equal(names(s.m).filter((n) => n === 'prepareAsync').length, 1);
@@ -465,9 +575,10 @@ test('suspend is allowed in READY, PLAYING and PAUSED only', async () => {
     assert.deepEqual(s.m.illegal, []);
 });
 
-test('restore is allowed in NONE, PLAYING and PAUSED only', async () => {
+test('restore is allowed in NONE, PLAYING and PAUSED only, and never on a closed session', async () => {
     const s = setup();
-    await s.session.restore();
+    assert.equal(await s.session.restore(), false);
+    assert.equal(names(s.m).indexOf('restore'), -1);
     await s.session.open('http://host/a', {});
     assert.deepEqual(await outcome(s.session.restore()), { ok: false, name: 'InvalidStateError' });
     s.session.prepare();
@@ -479,6 +590,10 @@ test('restore is allowed in NONE, PLAYING and PAUSED only', async () => {
     await s.session.restore();
     await s.session.pause();
     await s.session.restore();
+    // A suspended player may read NONE natively while the session still holds it.
+    await s.session.suspend();
+    s.m.setState('NONE');
+    assert.equal(await s.session.restore(), true);
     assert.equal(names(s.m).filter((n) => n === 'restore').length, 3);
     assert.deepEqual(s.m.illegal, []);
 });
@@ -630,6 +745,10 @@ test('open aborts a running seek of the previous item without waiting for its ti
     const seek = outcome(s.session.seek(5000));
     let opened = false;
     s.session.open('http://host/b', {}).then(() => { opened = true; });
+    await flush();
+    assert.equal(names(s.m).slice(-1)[0], 'close');
+    assert.equal(opened, false);
+    t.mock.timers.tick(500);
     await flush();
     assert.equal(opened, true);
     assert.deepEqual(await seek, { ok: false, name: 'AbortError' });
