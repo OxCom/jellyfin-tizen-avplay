@@ -25,12 +25,41 @@ One Play in jellyfin-web runs these steps. Each step is a line in the diagnostic
 | First `oncurrentplaytime`, or native time rising on 2 polls | player | `oncurrentplaytime` or `native time advancing without callback`, then `playing` |
 | `play()` promise resolves, spinner hidden, video OSD shown | player, playbackManager | |
 
-The page stays opaque until `playing`. Only then does the page turn transparent so the video
-plane shows (`src/avplay/display.js`, `reveal`).
+The page stays opaque until the picture is confirmed, which can be seconds after `playing`.
+A TV reported `playing` at time 0 and kept time 0 for about 8 s before the picture came. The
+page turns transparent so the video plane shows (`src/avplay/display.js`, `reveal`) on the
+first of these:
+- native time rises by at least 100 ms after `playing` while the device is not buffering;
+- native time rises by at least 1 s after `playing`, even while the device reports buffering;
+- `onbufferingcomplete` arrives after `playing`;
+- a pause takes effect after `playing`;
+- 10 s pass after `playing`, for a stream whose time never reports.
+
+A start found by polling has already seen time rise, so it turns transparent at once. The
+timeline marks the moment as `picture shown` with the reason.
+
+A progressive transcode (`stream.ts`) is one long HTTP response. A paused player stops reading
+it, and the server drops the connection after its send timeout (nginx default 60 s). On resume
+after a pause of 30 s or more, the player therefore asks playbackManager to restart the stream
+at the same position. After `playing`, a native error restarts it the same way. So does a stream
+end more than 30 s before the run time of the media source, or of the item when the source has
+none. These restarts happen at most once per minute per item. A stall found by polling counts as
+such a failure too. A failure while paused waits: the stream restarts when the user resumes.
+The timeline marks each restart as `stream restart` with the reason.
+
+During a restart the page turns opaque and the loading spinner shows until the new stream plays.
+Callbacks from the old stream are ignored. A pause made in that time applies once the new stream
+starts. A stop in that time keeps playbackManager's late `play()` from opening AVPlay
+(`restart cancelled` in the timeline), even after another item started. When the new stream has not arrived 20 s after the
+request, the player raises `NETWORK_ERROR` (`stream restart failed` in `errors()`). The restart
+stays pending: playbackManager's error retry plays the item as the restart, with any pause made
+for it. A second early stream end inside the one-minute window raises `NETWORK_ERROR` instead of
+stopping, so playbackManager does not treat the cut as the end of the item.
 
 Native callbacks are not ordered the same on every firmware. `onbufferingstart`,
 `onbufferingprogress` and `onbufferingcomplete` may come during `prepareAsync`, after `play()`,
-or not at all. The player does not depend on them; they only restart the idle timers below.
+or not at all. The player does not depend on them. They restart the idle timers below, and an
+`onbufferingcomplete` after `playing` turns the page transparent.
 
 ## Timeouts
 

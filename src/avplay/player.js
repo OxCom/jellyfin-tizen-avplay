@@ -15,6 +15,20 @@
     var POLL_INTERVAL_MS = 500;
     var POLL_RISES = 2;
     var MIN_RISE_MS = 100;
+    // A first playtime can come seconds before the picture (a TV reported 0 for 8 s), so the
+    // page turns transparent only on rising time or buffering complete, or after this backstop.
+    var REVEAL_BACKSTOP_MS = 10000;
+    // A clock this far ahead is a running picture even if the buffering flag got stuck.
+    var BUFFERING_RISE_MS = 1000;
+    // A progressive transcode is one HTTP response; a paused reader loses it (nginx send_timeout
+    // is 60 s), so a longer pause restarts the stream server-side on resume.
+    var RESUME_RESTART_MS = 30000;
+    // One restart after a failure per item in this window, so a broken stream still errors.
+    var RESTART_INTERVAL_MS = 60000;
+    // A progressive stream that ends this far before the item's run time was cut off.
+    var EARLY_END_MS = 30000;
+    // playbackManager's changeStream has no error path, so a restart that never plays is an error.
+    var RESTART_TIMEOUT_MS = 20000;
     // A start found only by polling is watched: frozen time for this many polls is an error.
     var STALL_POLLS = 40;
     // With no oncurrentplaytime for this many polls, the poll drives timeupdate instead.
@@ -116,6 +130,10 @@
 
     function ignore() {}
 
+    function now() {
+        return new Date().getTime();
+    }
+
     // playbackManager's retry turns stream copy off. That changes nothing when the video was
     // already re-encoded: the URL says copy is off, or the server gave a video transcode reason.
     function videoReencoded(url) {
@@ -199,6 +217,13 @@
         this._muted = false;
         this._timeGate = null;
         this._pollTimer = null;
+        this._revealTimer = null;
+        // Kept across play(): the restart itself plays the item again through changeStream.
+        this._lastRestart = null;
+        this._restartTimer = null;
+        // The restart's play() and a pause made while waiting for it both outlive the generation.
+        this._pendingRestart = null;
+        this._pausePending = false;
         this._fallback = null;
         this._profile = null;
         this._preset = null;
@@ -232,6 +257,10 @@
         this._active = false;
         this._paused = false;
         this._wantPaused = false;
+        this._pausedAt = 0;
+        this._restarting = false;
+        this._restartOnResume = false;
+        this._fromRestart = false;
         this._lastTime = 0;
         this._duration = null;
         this._seeking = 0;
@@ -260,6 +289,8 @@
         this._pollStalls = 0;
         this._silentPolls = 0;
         this._startedByPoll = false;
+        this._revealed = false;
+        this._revealBase = null;
         this._destroySubtitles();
     };
 
@@ -305,6 +336,10 @@
         this._timeGate = null;
         window.clearTimeout(this._pollTimer);
         this._pollTimer = null;
+        window.clearTimeout(this._revealTimer);
+        this._revealTimer = null;
+        window.clearTimeout(this._restartTimer);
+        this._restartTimer = null;
     };
 
     // playbackManager calls this unbound (playbackmanager.js maps players through it).
@@ -338,6 +373,14 @@
     AvplayPlayer.prototype.play = function (options) {
         var self = this;
         var o = options || {};
+        var restart = self._takeRestart(o);
+        // playbackManager's changeStream plays even after the user stopped. Resolved, since a
+        // rejection would start its transcode retry.
+        if (restart && restart.cancelled) {
+            ns.log.info(TAG, 'restart cancelled', { generation: token });
+            diag().mark('restart cancelled');
+            return Promise.resolve();
+        }
         // A play after a startup failure is playbackManager's transcode retry or a new item.
         var failed = self._fallback;
         var retry = !!failed && !!o.item && failed.item.Id === o.item.Id;
@@ -395,6 +438,11 @@
         }
         self._clearTimers();
         self._reset(o, gen);
+        self._fromRestart = !!restart;
+        // A pause made during a restart belongs to that stream only.
+        if (!restart) {
+            self._pausePending = false;
+        }
         self._active = true;
         current = self;
         self._bindVisibility();
@@ -545,6 +593,7 @@
             }
             return;
         }
+        this._checkReveal(gen, t);
         if (this._silentPolls >= SILENT_POLLS && rising) {
             this._lastTime = t;
             this._timeupdate();
@@ -555,11 +604,15 @@
     // A start detected by polling has no callback to report a later stall, so a frozen time
     // while playing and not buffering raises an error once, as a native error would.
     AvplayPlayer.prototype._watchStall = function (rising) {
-        if (!this._startedByPoll || this._errorFired) {
+        if (!this._startedByPoll || this._errorFired || this._restarting) {
             return;
         }
         this._pollStalls = rising || this._buffering ? 0 : this._pollStalls + 1;
         if (this._pollStalls < STALL_POLLS) {
+            return;
+        }
+        if (this._restartAfterFailure('stalled')) {
+            this._pollStalls = 0;
             return;
         }
         ns.log.warn(TAG, 'playback time stalled', { ms: STALL_POLLS * POLL_INTERVAL_MS });
@@ -638,7 +691,14 @@
         }
         // showVideoOsd hides the current page, which must not count as the user leaving it.
         this._unbindLeave();
-        ns.avplayDisplay.reveal();
+        // The poll already saw time rise while not buffering, which is the reveal condition.
+        if (this._startedByPoll) {
+            this._reveal(gen, 'poll');
+        }
+        if (!this._revealed) {
+            this._revealBase = this._lastTime;
+            this._armRevealBackstop(gen);
+        }
         if (!this._playingFired) {
             this._playingFired = true;
             this._trigger('playing');
@@ -651,10 +711,52 @@
         st.resolve();
         this._selectDefaultSubtitle();
         this._applyDefaultAudio(gen);
+        // A pause made while the stream restarted applies to the new stream.
+        if (this._pausePending) {
+            this._pausePending = false;
+            this.pause();
+        }
         // Visibility changes are ignored during startup, so a hide that happened then applies now.
         if (window.document && window.document.hidden) {
             this._hidden();
         }
+    };
+
+    AvplayPlayer.prototype._armRevealBackstop = function (gen) {
+        var self = this;
+        window.clearTimeout(self._revealTimer);
+        self._revealTimer = window.setTimeout(function () {
+            self._revealTimer = null;
+            self._reveal(gen, 'backstop');
+        }, REVEAL_BACKSTOP_MS);
+    };
+
+    // Native time after the first frame; a rise while not buffering means a picture is up.
+    AvplayPlayer.prototype._checkReveal = function (gen, ms) {
+        if (this._revealed || this._startup || !this._playingFired || typeof ms !== 'number') {
+            return;
+        }
+        // A reading below the base means the first one was stale; rises count from the lower one.
+        if (this._revealBase === null || ms < this._revealBase) {
+            this._revealBase = ms;
+            return;
+        }
+        var rise = ms - this._revealBase;
+        if (rise >= BUFFERING_RISE_MS || (!this._buffering && rise >= MIN_RISE_MS)) {
+            this._reveal(gen, 'time rising');
+        }
+    };
+
+    // Once per generation; a torn-down or superseded generation never reveals.
+    AvplayPlayer.prototype._reveal = function (gen, reason) {
+        if (this._revealed || gen !== token || gen !== this._token || !this._active) {
+            return;
+        }
+        this._revealed = true;
+        window.clearTimeout(this._revealTimer);
+        this._revealTimer = null;
+        diag().mark('picture shown', { reason: reason, position: this._lastTime });
+        ns.avplayDisplay.reveal();
     };
 
     AvplayPlayer.prototype._timeupdate = function () {
@@ -706,6 +808,9 @@
                 if (self._playIssued && self._startup) {
                     self._firstFrame(gen);
                 }
+                if (!self._seeking) {
+                    self._checkReveal(gen, ms);
+                }
                 self._timeupdate();
             },
             onbufferingstart: function () {
@@ -735,6 +840,10 @@
                     self._bufferPercent = 100;
                     self._buffering = false;
                     self._trigger('canplay');
+                    // After the first frame only: before it there is no picture to show.
+                    if (self._playingFired && !self._startup) {
+                        self._reveal(gen, 'buffering complete');
+                    }
                 }
             },
             onevent: function (type, data) {
@@ -747,7 +856,22 @@
                 if (live()) {
                     self._lastCallback = 'onstreamcompleted';
                     diag().mark('onstreamcompleted');
-                    self.stop();
+                    if (self._restarting) {
+                        return;
+                    }
+                    self._updatePosition();
+                    if (!self._mayRestart() || !self._endedEarly()) {
+                        self.stop();
+                        return;
+                    }
+                    // A cut the restart window refuses is a failure, not an end: stop would save
+                    // the resume point at the cut and start the next item.
+                    if (!self._restartAfterFailure('stream ended early') && !self._errorFired) {
+                        self._errorFired = true;
+                        self._lastError = 'NETWORK_ERROR';
+                        diag().error('stream ended early', { position: self._lastTime });
+                        self._trigger('error', [{ type: 'NETWORK_ERROR' }]);
+                    }
                 }
             },
             onerror: function (code) {
@@ -764,7 +888,11 @@
                     return;
                 }
                 // playbackManager stops or restarts playback on the first error; more would repeat that.
-                if (self._errorFired) {
+                if (self._errorFired || self._restarting) {
+                    return;
+                }
+                // A progressive stream dropped by the server resumes at the same position.
+                if (self._restartAfterFailure('native error')) {
                     return;
                 }
                 self._errorFired = true;
@@ -800,6 +928,8 @@
             if (gen === token) {
                 self._seeking--;
                 self._lastTime = ms;
+                // A seek jump is no rise; measure from the target.
+                self._revealBase = ms;
                 self._drawSubtitles();
             }
         }, function (err) {
@@ -863,7 +993,13 @@
     AvplayPlayer.prototype.pause = function () {
         var self = this;
         var gen = self._token;
-        if (!self._active || self._wantPaused) {
+        if (!self._active || self._wantPaused || self._pausePending) {
+            return;
+        }
+        // The old stream is gone and the new one has not started, so the pause waits for it.
+        if (self._restarting || (self._startup && self._fromRestart)) {
+            self._pausePending = true;
+            self._trigger('pause');
             return;
         }
         // Before the first frame the native player is not PLAYING, so the state guard would refuse it.
@@ -873,11 +1009,15 @@
         }
         self._wantPaused = true;
         getSession().pause().then(function () {
-            if (gen !== token || self._paused) {
+            // A restart took over this pause (see _restartAfterFailure).
+            if (gen !== token || self._paused || self._restarting) {
                 return;
             }
             self._paused = true;
+            self._pausedAt = now();
             self._trigger('pause');
+            // A paused frame after the first frame is a picture.
+            self._reveal(gen, 'paused');
         }, function (err) {
             if (gen === token) {
                 self._wantPaused = false;
@@ -889,10 +1029,32 @@
     AvplayPlayer.prototype.unpause = function () {
         var self = this;
         var gen = self._token;
-        if (!self._active || !self._wantPaused) {
+        if (!self._active) {
+            return;
+        }
+        if (self._pausePending) {
+            self._pausePending = false;
+            self._trigger('unpause');
+            return;
+        }
+        if (!self._wantPaused) {
             return;
         }
         self._wantPaused = false;
+        var failed = self._restartOnResume;
+        if (failed || (self._paused && self._canRestart() && now() - self._pausedAt >= RESUME_RESTART_MS)) {
+            self._restartOnResume = false;
+            // A long pause is not the stream's fault, so only a failure counts toward the 60 s window.
+            if (failed) {
+                self._lastRestart = { itemId: (self._options.item || {}).Id, at: now() };
+            }
+            if (self._paused) {
+                self._paused = false;
+                self._trigger('unpause');
+            }
+            self._restartAt(failed ? 'failure while paused' : 'resume after pause');
+            return;
+        }
         getSession().play().then(function () {
             if (gen !== token || !self._paused) {
                 return;
@@ -908,7 +1070,7 @@
     };
 
     AvplayPlayer.prototype.paused = function () {
-        return this._paused;
+        return this._paused || this._pausePending;
     };
 
     // The reference allows no other AVPlay call until a seek calls back, so a seek in flight
@@ -923,6 +1085,10 @@
 
     AvplayPlayer.prototype._teardown = function () {
         this._captureTime();
+        if (this._restarting && this._loading) {
+            this._loading.hide();
+        }
+        this._restarting = false;
         this._active = false;
         token++;
         this._clearTimers();
@@ -942,6 +1108,7 @@
         // playbackManager stops the player when the user starts something else
         // (playbackmanager.js:3614); its give-up path after a failure never does.
         this._fallback = null;
+        this._cancelRestart();
         if (!this._active) {
             return Promise.resolve();
         }
@@ -961,6 +1128,7 @@
         // playbackManager gave up on the item (playbackmanager.js:3528, destroyPlayer).
         var fallback = this._fallback;
         this._fallback = null;
+        this._cancelRestart();
         if (fallback) {
             this._scheduleFallback(fallback);
         }
@@ -1032,6 +1200,146 @@
         }
         var path = String(this._options.url || '').split('?')[0];
         return path.toLowerCase().indexOf('.m3u8') >= 0;
+    };
+
+    // playbackManager's seek restarts a non-seekable stream server-side (changeStream).
+    AvplayPlayer.prototype._canRestart = function () {
+        var pm = this._playbackManager;
+        return !this.seekable() && !!pm && typeof pm.seek === 'function';
+    };
+
+    // A failed or ended stream can read 0, so the position never goes back below the last one known.
+    AvplayPlayer.prototype._updatePosition = function () {
+        var known = this._lastTime;
+        this._captureTime();
+        this._lastTime = Math.max(known, this._lastTime);
+    };
+
+    // The target is absolute, as playbackManager's seek expects.
+    AvplayPlayer.prototype._restartAt = function (reason) {
+        var self = this;
+        var gen = self._token;
+        self._updatePosition();
+        var ticks = ns.time.msToTicks(self._lastTime + self._offsetMs);
+        ns.log.info(TAG, 'stream restart', { reason: reason, position: ns.time.ticksToMs(ticks), generation: gen });
+        diag().mark('stream restart', { reason: reason, position: ns.time.ticksToMs(ticks) });
+        // playbackManager stops the old encoding before the new play() (changeStreamToUrl), so
+        // this generation's end or error callbacks are expected from here on.
+        self._restarting = true;
+        self._pendingRestart = { itemId: (self._options.item || {}).Id, ticks: ticks, cancelled: false };
+        if (self._loading) {
+            self._loading.show();
+        }
+        // The old stream closes behind a transparent page, which shows white until the new one plays.
+        ns.avplayDisplay.deactivate();
+        window.clearTimeout(self._restartTimer);
+        self._restartTimer = window.setTimeout(function () {
+            self._restartTimer = null;
+            self._restartFailed(gen, 'no new stream in time');
+        }, RESTART_TIMEOUT_MS);
+        try {
+            self._playbackManager.seek(ticks, self);
+        } catch (e) {
+            self._restartFailed(gen, e && e.name);
+        }
+    };
+
+    AvplayPlayer.prototype._restartFailed = function (gen, reason) {
+        if (gen !== token || gen !== this._token || !this._restarting) {
+            return;
+        }
+        window.clearTimeout(this._restartTimer);
+        this._restartTimer = null;
+        // The restart stays pending, with any pause made for it: playbackManager's error retry
+        // plays the same item through changeStream, and that play is the restart.
+        this._restarting = false;
+        if (this._loading) {
+            this._loading.hide();
+        }
+        ns.log.warn(TAG, 'stream restart failed', { reason: reason, generation: gen });
+        diag().error('stream restart failed', { reason: reason });
+        this._lastError = 'NETWORK_ERROR';
+        if (this._errorFired) {
+            return;
+        }
+        this._errorFired = true;
+        this._trigger('error', [{ type: 'NETWORK_ERROR' }]);
+    };
+
+    // A live restart is consumed by any play of its item, since the error retry starts at
+    // getCurrentTicks; a play of another item drops it. A cancelled restart stays until its late
+    // changeStream play: the only play with resetSubtitleOffset false (playbackmanager.js:1766),
+    // carrying the target as its start position (createStreamInfo).
+    AvplayPlayer.prototype._takeRestart = function (o) {
+        var pending = this._pendingRestart;
+        if (!pending) {
+            return null;
+        }
+        var sameItem = !!o.item && o.item.Id === pending.itemId;
+        if (!pending.cancelled) {
+            this._pendingRestart = null;
+            return sameItem ? pending : null;
+        }
+        var late = sameItem && o.resetSubtitleOffset === false &&
+            (o.playerStartPositionTicks === pending.ticks || o.transcodingOffsetTicks === pending.ticks);
+        if (!late) {
+            return null;
+        }
+        this._pendingRestart = null;
+        return pending;
+    };
+
+    AvplayPlayer.prototype._cancelRestart = function () {
+        this._pausePending = false;
+        if (this._pendingRestart) {
+            this._pendingRestart.cancelled = true;
+        }
+    };
+
+    // After the first frame only; a startup failure keeps its own handling.
+    AvplayPlayer.prototype._mayRestart = function () {
+        return !this._startup && this._playingFired && this._canRestart();
+    };
+
+    AvplayPlayer.prototype._restartAfterFailure = function (reason) {
+        if (!this._mayRestart()) {
+            return false;
+        }
+        if (this._restartOnResume) {
+            return true;
+        }
+        var itemId = (this._options.item || {}).Id;
+        var last = this._lastRestart;
+        if (last && last.itemId === itemId && now() - last.at < RESTART_INTERVAL_MS) {
+            return false;
+        }
+        // Restarting now would start playback the user paused; unpause restarts instead.
+        if (this._paused) {
+            this._restartOnResume = true;
+            ns.log.info(TAG, 'stream restart on resume', { reason: reason, generation: this._token });
+            diag().mark('stream restart on resume', { reason: reason });
+            return true;
+        }
+        this._lastRestart = { itemId: itemId, at: now() };
+        // A pause still in flight may yet fail; it applies to the new stream instead.
+        if (this._wantPaused) {
+            this._wantPaused = false;
+            this._pausePending = true;
+            this._trigger('pause');
+        }
+        this._restartAt(reason);
+        return true;
+    };
+
+    // AVPlay reports no duration for a progressive transcode. The media source is the version
+    // playing, so its run time comes before the item's.
+    AvplayPlayer.prototype._endedEarly = function () {
+        var o = this._options;
+        var runTicks = (o.mediaSource && o.mediaSource.RunTimeTicks) || (o.item && o.item.RunTimeTicks);
+        if (!runTicks) {
+            return false;
+        }
+        return this._lastTime + this._offsetMs < ns.time.ticksToMs(runTicks) - EARLY_END_MS;
     };
 
     // AVPlay has no fractional rate, no picture-in-picture and no second subtitle surface.
@@ -1568,7 +1876,7 @@
     // on the error, as for any other native failure.
     AvplayPlayer.prototype._restoreFailed = function (gen, err) {
         this._commandFailed('restore', err);
-        if (isAbort(err) || gen !== token || this._errorFired) {
+        if (isAbort(err) || gen !== token || this._errorFired || this._restarting) {
             return;
         }
         var type = errorType(err && err.name);

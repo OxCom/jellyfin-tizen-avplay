@@ -189,10 +189,12 @@ test('play resolves after first playtime', async (t) => {
     assert.equal(fired(ss, 'playing').length, 1);
     assert.equal(ss.deps.loadingHidden, 1);
     assert.equal(ss.deps.osdShown, 1);
-    assert.equal(ss.ctx.document.documentElement.classList.contains('avplay-active'), true);
+    // A first playtime is not yet a picture; the page turns transparent once time rises.
+    assert.equal(ss.ctx.document.documentElement.classList.contains('avplay-active'), false);
 
     ss.m.fire('oncurrentplaytime', 300);
     assert.equal(fired(ss, 'playing').length, 1);
+    assert.equal(ss.ctx.document.documentElement.classList.contains('avplay-active'), true);
     assert.deepEqual(ss.m.illegal, []);
 });
 
@@ -742,6 +744,7 @@ test('second play during startup resolves the old one without close or stopped',
     // One teardown of the native player, done by open for the new item; no player close.
     assert.equal(count(s.m, 'close'), 1);
     assert.deepEqual(names(s.m).slice(-7, -3), ['stop', 'close', 'open', 'setListener']);
+    s.m.fire('oncurrentplaytime', 500);
     assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), true);
     assert.deepEqual(s.m.illegal, []);
 });
@@ -2645,4 +2648,625 @@ test('the probe plays the last stream on its own, then closes AVPlay and restore
     assert.equal(s.ctx.document.documentElement.classList.contains('avplay-active'), false);
     assert.equal(JSON.stringify(result).indexOf('SECRET'), -1);
     assert.deepEqual(s.m.illegal, []);
+});
+
+// player.js looks reveal up at call time, so the wrapper sees every call.
+function countReveals(s) {
+    const display = s.ctx.JellyfinTizen.avplayDisplay;
+    const real = display.reveal;
+    const counter = { n: 0 };
+    display.reveal = function () {
+        counter.n++;
+        return real.apply(this, arguments);
+    };
+    return counter;
+}
+
+function revealed(s) {
+    return s.ctx.document.documentElement.classList.contains('avplay-active');
+}
+
+test('a first playtime at 0 while buffering keeps the page opaque', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    const [p] = await reachPlaying(s, { fullscreen: true });
+    s.m.fire('onbufferingstart');
+    s.m.fire('oncurrentplaytime', 0);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(fired(s, 'playing').length, 1);
+    assert.equal(s.deps.osdShown, 1);
+    // Time moving while the device still buffers is no proof of a picture.
+    s.m.fire('oncurrentplaytime', 500);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(reveals.n, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('native time rising after the first frame reveals the page once', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    await startPlayback(s);
+    assert.equal(revealed(s), false);
+    s.m.fire('oncurrentplaytime', 50);
+    assert.equal(revealed(s), false);
+    s.m.fire('oncurrentplaytime', 150);
+    assert.equal(revealed(s), true);
+    s.m.fire('oncurrentplaytime', 400);
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(reveals.n, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('buffering complete after the first frame reveals the page once', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    await startPlayback(s);
+    assert.equal(revealed(s), false);
+    s.m.fire('onbufferingcomplete');
+    assert.equal(revealed(s), true);
+    s.m.fire('onbufferingcomplete');
+    s.m.fire('oncurrentplaytime', 1000);
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(reveals.n, 1);
+});
+
+test('a stream whose time never moves is revealed 10 s after the first frame', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    await startPlayback(s);
+    t.mock.timers.tick(9999);
+    await settle();
+    assert.equal(revealed(s), false);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(revealed(s), true);
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(reveals.n, 1);
+});
+
+test('a first frame found by polling reveals the page at once', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    const [p] = await reachPlaying(s);
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 400);
+    assert.equal(revealed(s), false);
+    await pollTo(t, s, 900);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(revealed(s), true);
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(reveals.n, 1);
+});
+
+test('stop before the reveal never reveals, also not from the backstop', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    await startPlayback(s);
+    await s.player.stop();
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(reveals.n, 0);
+    // A superseded generation's backstop must not reveal the next startup either.
+    await startPlayback(s);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(reveals.n, 0);
+    await s.player.stop();
+    await p;
+    assert.deepEqual(s.m.illegal, []);
+});
+
+// The player reads wall time through the context's Date at call time.
+function fakeClock(s) {
+    const RealDate = Date;
+    const clock = { now: 1700000000000 };
+    function FakeDate() {
+        return new RealDate(clock.now);
+    }
+    FakeDate.now = function () { return clock.now; };
+    s.ctx.Date = FakeDate;
+    return clock;
+}
+
+const RUNTIME_TICKS = 72000000000;
+const PROGRESSIVE = {
+    url: 'http://host/videos/1/stream.ts?api_key=k',
+    playMethod: 'Transcode',
+    playerStartPositionTicks: 300000000,
+    transcodingOffsetTicks: 300000000,
+    item: { Id: 'item-1', ServerId: 'server-1', RunTimeTicks: RUNTIME_TICKS }
+};
+
+async function setupRestart(t) {
+    const s = await setup(t);
+    s.clock = fakeClock(s);
+    s.seeks = [];
+    s.deps.playbackManager.seek = function (ticks, player) { s.seeks.push([ticks, player]); };
+    return s;
+}
+
+async function pauseFor(s, ms) {
+    s.player.pause();
+    await settle();
+    assert.equal(s.player.paused(), true);
+    s.clock.now += ms;
+    s.player.unpause();
+    await settle();
+}
+
+test('resume after a pause over 30 s restarts a progressive transcode at the same position', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    await pauseFor(s, 31000);
+    // 5 s into a stream that starts 30 s into the item.
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 350000000);
+    assert.equal(s.seeks[0][1], s.player);
+    assert.equal(count(s.m, 'play'), 1);
+    assert.equal(fired(s, 'unpause').length, 1);
+    assert.equal(s.player.paused(), false);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('resume after a short pause plays natively', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    await pauseFor(s, 10000);
+    assert.equal(s.seeks.length, 0);
+    assert.equal(count(s.m, 'play'), 2);
+    assert.equal(fired(s, 'unpause').length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('resume after a long pause of a seekable stream plays natively', async (t) => {
+    const s = await setupRestart(t);
+    const cases = [
+        { playMethod: 'Transcode', url: 'http://host/videos/1/master.m3u8?api_key=k', item: PROGRESSIVE.item },
+        { playMethod: 'DirectPlay', url: 'http://host/videos/1/stream.mkv', item: PROGRESSIVE.item }
+    ];
+    for (const options of cases) {
+        await startPlayback(s, options);
+        const plays = count(s.m, 'play');
+        await pauseFor(s, 31000);
+        assert.equal(count(s.m, 'play'), plays + 1, options.url);
+    }
+    assert.equal(s.seeks.length, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('resume after a long pause without playbackManager.seek plays natively', async (t) => {
+    const s = await setupRestart(t);
+    delete s.deps.playbackManager.seek;
+    await startPlayback(s, PROGRESSIVE);
+    await pauseFor(s, 31000);
+    assert.equal(count(s.m, 'play'), 2);
+    assert.equal(fired(s, 'unpause').length, 1);
+});
+
+test('a native error after the first frame of a progressive transcode restarts the stream', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(fired(s, 'error').length, 0);
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 350000000);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a second native error within 60 s of a restart is reported, also after the new play', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    // playbackManager's changeStream plays the same item again at the new offset.
+    await startPlayback(s, PROGRESSIVE);
+    s.clock.now += 30000;
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(fired(s, 'error').length, 1);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('an early end of a progressive transcode restarts the stream', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 350000000);
+});
+
+test('the end of a progressive transcode near the run time stops as before', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    // 10 s before the end of the item.
+    s.m.setCurrentTime(RUNTIME_TICKS / 10000 - 30000 - 10000);
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.equal(s.seeks.length, 0);
+});
+
+// playbackManager stops the old encoding before it plays the new stream (changeStreamToUrl),
+// so the old stream may end or fail while the restart is pending.
+test('the old stream ending or failing after a resume restart changes nothing', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    await pauseFor(s, 31000);
+    s.m.fire('onstreamcompleted');
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('the old stream ending after an error restart changes nothing', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('a native error during the startup of a progressive transcode still fails the startup', async (t) => {
+    const s = await setupRestart(t);
+    const p = outcome(s.player.play(Object.assign({}, PROGRESSIVE)));
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    assert.deepEqual(await p, { ok: false, name: 'PlayerError' });
+    assert.equal(s.seeks.length, 0);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+// What changeStream plays after a restart at 35 s (createStreamInfo in playbackmanager.js).
+const RESTART_TICKS = 350000000;
+// Only changeStream sets resetSubtitleOffset to false (playbackmanager.js:1766).
+const RESTARTED = Object.assign({}, PROGRESSIVE, {
+    playerStartPositionTicks: RESTART_TICKS,
+    transcodingOffsetTicks: RESTART_TICKS,
+    resetSubtitleOffset: false
+});
+
+async function restartOnError(s) {
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], RESTART_TICKS);
+}
+
+test('a restart that never plays the new stream raises one network error after 20 s', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    const hidden = s.deps.loadingHidden;
+    t.mock.timers.tick(19999);
+    await settle();
+    assert.equal(fired(s, 'error').length, 0);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(fired(s, 'error')[0].args[0].type, 'NETWORK_ERROR');
+    assert.equal(s.deps.loadingHidden, hidden + 1);
+    // playbackManager handles the error; a late end of the old stream adds nothing.
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+});
+
+// onPlaybackError retries through changeStream, starting at getCurrentTicks (playbackmanager.js).
+test('a retry after the 20 s restart error opens the new stream', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    const opens = count(s.m, 'open');
+    await startPlayback(s, RESTARTED);
+    assert.equal(count(s.m, 'open'), opens + 1);
+    assert.equal(fired(s, 'playing').length, 2);
+});
+
+test('a pause made before the 20 s restart error applies to the retry', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    s.player.pause();
+    t.mock.timers.tick(20000);
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(s.player.paused(), true);
+    // The retry starts where the native clock reads, not at the restart target.
+    await startPlayback(s, Object.assign({}, PROGRESSIVE, { playerStartPositionTicks: 340000000, transcodingOffsetTicks: 340000000, resetSubtitleOffset: false }));
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(s.player.paused(), true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a native error while a pause is in flight restarts at once and pauses the new stream', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.pause();
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    // The late pause confirmation from the old stream fires nothing more.
+    assert.equal(fired(s, 'pause').length, 1);
+    assert.equal(s.player.paused(), true);
+    await startPlayback(s, RESTARTED);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 2);
+    assert.equal(s.player.paused(), true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a second early end within 60 s raises a network error instead of stopping', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    await startPlayback(s, RESTARTED);
+    s.clock.now += 10000;
+    s.m.setCurrentTime(5000);
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(fired(s, 'stopped').length, 0);
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(fired(s, 'error')[0].args[0].type, 'NETWORK_ERROR');
+});
+
+test('a failed restore during a restart raises no error', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    setHidden(s, true);
+    await settle();
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    nativeThrows(s, 'restore');
+    setHidden(s, false);
+    await settle();
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('a restart whose playbackManager.seek throws raises the network error at once', async (t) => {
+    const s = await setupRestart(t);
+    s.deps.playbackManager.seek = function () { throw new Error('no current item'); };
+    await startPlayback(s, PROGRESSIVE);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(fired(s, 'error')[0].args[0].type, 'NETWORK_ERROR');
+});
+
+test('a native error while paused restarts only on resume', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.pause();
+    await settle();
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.equal(fired(s, 'error').length, 0);
+    s.clock.now += 1000;
+    s.player.unpause();
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], RESTART_TICKS);
+    assert.equal(count(s.m, 'play'), 1);
+    assert.equal(fired(s, 'unpause').length, 1);
+});
+
+test('a pause during the restart gap is applied after the new stream starts', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    s.player.pause();
+    await settle();
+    assert.equal(fired(s, 'pause').length, 1);
+    assert.equal(count(s.m, 'pause'), 0);
+    assert.equal(s.player.paused(), true);
+    await startPlayback(s, RESTARTED);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 1);
+    assert.equal(s.player.paused(), true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('an unpause during the restart gap drops the pending pause', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    s.player.pause();
+    s.player.unpause();
+    await settle();
+    assert.equal(fired(s, 'unpause').length, 1);
+    assert.equal(s.player.paused(), false);
+    await startPlayback(s, RESTARTED);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 0);
+    assert.equal(s.player.paused(), false);
+});
+
+test('a pause during the restart gap does not carry over to a different stream', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    s.player.pause();
+    await startPlayback(s, { url: 'http://host/videos/2/stream.mkv', playMethod: 'DirectPlay', item: { Id: 'item-2' } });
+    await settle();
+    assert.equal(count(s.m, 'pause'), 0);
+    assert.equal(s.player.paused(), false);
+});
+
+test('stop during the restart gap keeps the late restart from playing', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    await s.player.stop();
+    const opens = count(s.m, 'open');
+    // Resolved, not rejected: a rejection would start playbackManager's transcode retry.
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, RESTARTED))), { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'open'), opens);
+    assert.equal(fired(s, 'playing').length, 1);
+    // A later play of the item works as usual.
+    await startPlayback(s, PROGRESSIVE);
+    assert.equal(count(s.m, 'open'), opens + 1);
+});
+
+const OTHER_STREAM = { url: 'http://host/videos/2/stream.mkv', playMethod: 'DirectPlay', item: { Id: 'item-2' } };
+
+test('a late restart after stop and a different item does not replace that item', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    await s.player.stop();
+    await startPlayback(s, OTHER_STREAM);
+    const opens = count(s.m, 'open');
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, RESTARTED))), { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'open'), opens);
+    assert.equal(s.m.api.getState(), 'PLAYING');
+    assert.equal(fired(s, 'playing').length, 2);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+test('a late restart after stop and a replay of the item does not replace the replay', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    await s.player.stop();
+    await startPlayback(s, PROGRESSIVE);
+    const opens = count(s.m, 'open');
+    assert.deepEqual(await outcome(s.player.play(Object.assign({}, RESTARTED))), { ok: true });
+    await settle();
+    assert.equal(count(s.m, 'open'), opens);
+    assert.equal(fired(s, 'playing').length, 2);
+});
+
+test('a user play at the restart position after stop plays', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    await s.player.stop();
+    const opens = count(s.m, 'open');
+    await startPlayback(s, Object.assign({}, RESTARTED, { resetSubtitleOffset: undefined }));
+    assert.equal(count(s.m, 'open'), opens + 1);
+});
+
+// After the 20 s error playbackManager gives up, so the late restart never comes; a later
+// stream change of the same item must still play.
+test('a stream change of a later playback is not taken for a cancelled restart', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    t.mock.timers.tick(20000);
+    await settle();
+    s.player.destroy();
+    await startPlayback(s, PROGRESSIVE);
+    const opens = count(s.m, 'open');
+    await startPlayback(s, Object.assign({}, PROGRESSIVE, {
+        playerStartPositionTicks: 400000000, transcodingOffsetTicks: 400000000, resetSubtitleOffset: false
+    }));
+    assert.equal(count(s.m, 'open'), opens + 1);
+});
+
+test('an early end is judged against the media source run time first', async (t) => {
+    const s = await setupRestart(t);
+    // The playing version is 60 s long, the item says 2 h.
+    await startPlayback(s, Object.assign({}, PROGRESSIVE, { mediaSource: { Id: 'ms-1', RunTimeTicks: 600000000 } }));
+    s.m.setCurrentTime(25000);
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+test('an end near the run time stops even when the native time reads 0', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.fire('oncurrentplaytime', RUNTIME_TICKS / 10000 - 30000 - 10000);
+    s.m.setCurrentTime(0);
+    s.m.fire('onstreamcompleted');
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+test('a restart shows the spinner and keeps the page opaque until the new stream shows', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.fire('oncurrentplaytime', 500);
+    assert.equal(revealed(s), true);
+    const shown = s.deps.loadingShown;
+    await restartOnError(s);
+    assert.equal(s.deps.loadingShown, shown + 1);
+    assert.equal(revealed(s), false);
+    const hidden = s.deps.loadingHidden;
+    await startPlayback(s, RESTARTED);
+    assert.equal(s.deps.loadingHidden, hidden + 1);
+    assert.equal(revealed(s), false);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(revealed(s), true);
+});
+
+test('a stall found by polling on a progressive transcode restarts the stream', async (t) => {
+    const s = await setupRestart(t);
+    const [p] = await reachPlaying(s, PROGRESSIVE);
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 500);
+    await pollTo(t, s, 1000);
+    assert.deepEqual(await p, { ok: true });
+    for (let i = 0; i < 40; i++) {
+        await pollTo(t, s, 1000);
+    }
+    assert.equal(s.seeks.length, 1);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('a confirmed pause after playing reveals the page', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    assert.equal(revealed(s), false);
+    s.player.pause();
+    await settle();
+    assert.equal(revealed(s), true);
+});
+
+test('a rise of 1 s reveals the page even while the device still reports buffering', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.fire('onbufferingstart');
+    s.m.fire('oncurrentplaytime', 500);
+    assert.equal(revealed(s), false);
+    s.m.fire('oncurrentplaytime', 1000);
+    assert.equal(revealed(s), true);
+});
+
+test('a time reading below the reveal base becomes the new base', async (t) => {
+    const s = await setup(t);
+    const [p] = await reachPlaying(s);
+    s.m.fire('oncurrentplaytime', 5000);
+    assert.deepEqual(await p, { ok: true });
+    s.m.fire('oncurrentplaytime', 0);
+    assert.equal(revealed(s), false);
+    s.m.fire('oncurrentplaytime', 150);
+    assert.equal(revealed(s), true);
 });

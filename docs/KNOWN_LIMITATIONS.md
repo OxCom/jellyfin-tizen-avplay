@@ -21,6 +21,15 @@
   `Protocol: http`, `Container: ts`. A seek, an audio track change or a subtitle change restarts
   the transcode on the server, so it takes a few seconds. A server-side proxy that rewrites the
   device profile back to HLS defeats this.
+- **A pause over 30 s restarts a progressive transcode on resume.** The server drops a stream
+  the paused player stops reading, so resume restarts it on the server at the same position.
+  That takes a few seconds, like a seek, with the loading spinner on an opaque page. A dropped
+  stream during playback restarts the same way, once per minute at most; a second failure within
+  that minute ends playback with an error. A stream dropped while paused restarts on resume. A
+  restart that brings no new stream within 20 s ends playback with a network error. During a
+  restart, jellyfin-web first stops the old encoding on the server. A stop pressed in that short
+  window can leave jellyfin-web treating the player as current until the next play. This is
+  upstream `playbackmanager.js` behaviour.
 
 ## Fallback
 
