@@ -28,6 +28,11 @@
     var GUARD_MS = 1500;
     var blocked = false;
     var blockerEl = null;
+    var posterEl = null;
+    var labelEl = null;
+    var LOADING_CLASS = 'avplay-loading';
+    // jellyfin-web has no "Loading" string and no global translate function on release-12.z.
+    var LOADING_TEXT = 'Loading';
     var blockHandler = null;
     var keysOn = false;
     var guard = null;
@@ -204,32 +209,109 @@
         }
     }
 
+    // A CSS string needs its quotes, parentheses and backslashes escaped; a raw line break ends it.
+    function cssUrl(url) {
+        return 'url("' + url.replace(/[\r\n\f]/g, '').replace(/[\\"'()]/g, '\\$&') + '")';
+    }
+
+    function setPoster(url) {
+        if (!posterEl) {
+            return;
+        }
+        posterEl.style.backgroundImage = typeof url === 'string' && url ? cssUrl(url) : '';
+    }
+
+    function setProgress(percent) {
+        if (!labelEl) {
+            return;
+        }
+        var p = percent === null || percent === undefined || percent === '' ? NaN : Number(percent);
+        if (!isFinite(p)) {
+            labelEl.textContent = LOADING_TEXT;
+            return;
+        }
+        var shown = Math.round(Math.max(0, p));
+        // A full buffer still waits for the picture, up to the player's 10 s reveal backstop.
+        if (shown >= 100) {
+            labelEl.textContent = LOADING_TEXT;
+            return;
+        }
+        labelEl.textContent = LOADING_TEXT + ' ' + shown + '%';
+    }
+
+    function makeLayer(doc, className, full) {
+        var el = doc.createElement('div');
+        el.className = className;
+        el.style.position = 'absolute';
+        el.style.left = '0';
+        el.style.width = '100%';
+        if (full) {
+            el.style.top = '0';
+            el.style.height = '100%';
+        }
+        return el;
+    }
+
+    // Poster, then the bottom gradient, then our loader; loading.css hides jellyfin-web's spinner
+    // meanwhile. Removing the element frees the poster bitmap; no Image object is kept.
+    function buildBlocker(doc) {
+        var el = doc.createElement('div');
+        el.className = BLOCKER_CLASS;
+        el.style.position = 'fixed';
+        el.style.left = '0';
+        el.style.top = '0';
+        el.style.width = '100%';
+        el.style.height = '100%';
+        el.style.zIndex = BLOCKER_Z;
+        el.style.pointerEvents = 'auto';
+        var poster = makeLayer(doc, 'avplay-poster', true);
+        poster.style.backgroundColor = '#000';
+        poster.style.backgroundSize = 'cover';
+        poster.style.backgroundPosition = 'center';
+        poster.style.backgroundRepeat = 'no-repeat';
+        el.appendChild(poster);
+        el.appendChild(makeLayer(doc, 'avplay-gradient', true));
+        var loader = makeLayer(doc, 'avplay-loader', false);
+        loader.style.bottom = '8%';
+        loader.style.textAlign = 'center';
+        var ring = doc.createElement('div');
+        ring.className = 'avplay-loader-ring';
+        var text = doc.createElement('div');
+        text.className = 'avplay-loader-label';
+        loader.appendChild(ring);
+        loader.appendChild(text);
+        el.appendChild(loader);
+        posterEl = poster;
+        labelEl = text;
+        return el;
+    }
+
     // Below jellyfin-web's loading spinner (.docspinner, z-index 9999999) and above its dialogs.
-    function block(handler) {
+    // A block while blocked keeps the element and its poster image.
+    function block(handler, posterUrl) {
         var doc = window.document;
         blockHandler = handler || null;
         if (guard) {
             window.clearTimeout(guard.timer);
             guard = null;
         }
+        // playbackManager picks a random backdrop for each stream, a restart's too, so the image
+        // set first stays; only a poster left black takes the new one.
         if (blocked) {
+            if (posterEl && !posterEl.style.backgroundImage) {
+                setPoster(posterUrl);
+            }
+            setProgress(null);
             return;
         }
         blocked = true;
         if (doc.body) {
-            var el = doc.createElement('div');
-            el.className = BLOCKER_CLASS;
-            el.style.position = 'fixed';
-            el.style.left = '0';
-            el.style.top = '0';
-            el.style.width = '100%';
-            el.style.height = '100%';
-            el.style.zIndex = BLOCKER_Z;
-            el.style.background = 'rgba(0, 0, 0, 0.6)';
-            el.style.pointerEvents = 'auto';
-            doc.body.appendChild(el);
-            blockerEl = el;
+            blockerEl = buildBlocker(doc);
+            setPoster(posterUrl);
+            setProgress(null);
+            doc.body.appendChild(blockerEl);
         }
+        root().classList.add(LOADING_CLASS);
         setKeyListeners(true);
         setPointerListeners(true);
     }
@@ -245,10 +327,13 @@
         if (!guard) {
             setKeyListeners(false);
         }
+        root().classList.remove(LOADING_CLASS);
         if (blockerEl && blockerEl.parentNode) {
             blockerEl.parentNode.removeChild(blockerEl);
         }
         blockerEl = null;
+        posterEl = null;
+        labelEl = null;
     }
 
     function isBlocked() {
@@ -293,6 +378,7 @@
         isActive: isActive,
         block: block,
         unblock: unblock,
-        isBlocked: isBlocked
+        isBlocked: isBlocked,
+        setProgress: setProgress
     };
 })(window);

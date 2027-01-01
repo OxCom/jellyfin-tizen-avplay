@@ -29,6 +29,15 @@
     var EARLY_END_MS = 30000;
     // playbackManager's changeStream has no error path, so a restart that never plays is an error.
     var RESTART_TIMEOUT_MS = 20000;
+    // Arrow-key seeks (fastForward/rewind) within this time of the last press are one seek, so a
+    // progressive transcode restarts once on the server instead of once per press.
+    var SEEK_COALESCE_MS = 1000;
+    // A relative seek stops this far before the run time, so it never lands on the end.
+    var SEEK_END_MARGIN_MS = 5000;
+    // emby-slider.js shares one finish timer between sliders, so a step on another slider within
+    // 1 s can leave the position slider's keyboardDragging set. It counts only this long after a
+    // real step, and each step (an input event) renews it.
+    var SLIDER_STEP_HOLD_MS = 1500;
     // playbackManager's transcode retry needs a PlaybackInfo round trip; past this none is coming.
     var RETRY_GAP_MS = 30000;
     // A start found only by polling is watched: frozen time for this many polls is an error.
@@ -69,6 +78,9 @@
     var lastUrl = null;
     var probing = false;
     var fallbacks = 0;
+    // The last keyboard step on an OSD position slider: { el, at } (sliderKeyDragging).
+    var sliderStep = null;
+    var sliderStepsHeard = false;
 
     var NO_DIAG = { begin: ignore, mark: ignore, error: ignore };
 
@@ -241,6 +253,7 @@
         // Kept across play(): the restart itself plays the item again through changeStream.
         this._lastRestart = null;
         this._restartTimer = null;
+        this._seekTimer = null;
         // The restart's play() and a pause made while waiting for it both outlive the generation.
         this._pendingRestart = null;
         this._pausePending = false;
@@ -263,6 +276,7 @@
         this._retries = 0;
         this._lastError = null;
         this._reset({}, 0);
+        listenSliderSteps();
         useConfirm(d.confirm);
         syncDebug();
     }
@@ -290,6 +304,10 @@
         this._duration = null;
         this._seeking = 0;
         this._seekTarget = 0;
+        // Absolute ms of a coalesced fastForward/rewind seek that has not been sent yet.
+        this._seekPendingMs = null;
+        // Absolute ms where the presses started; a burst that ends there sends nothing.
+        this._seekBaseMs = null;
         this._playIssued = false;
         this._playingFired = false;
         this._errorFired = false;
@@ -303,6 +321,8 @@
         this._suspended = false;
         this._suspendJob = null;
         this._resumeOnShow = false;
+        // Set once _closeAfterError closed AVPlay; hide and show then have nothing to act on.
+        this._closedAfterError = false;
         this._subtitleChosen = false;
         this._phase = 'idle';
         this._prepared = false;
@@ -365,6 +385,14 @@
         this._revealTimer = null;
         window.clearTimeout(this._restartTimer);
         this._restartTimer = null;
+        this._cancelCoalescedSeek();
+    };
+
+    AvplayPlayer.prototype._cancelCoalescedSeek = function () {
+        window.clearTimeout(this._seekTimer);
+        this._seekTimer = null;
+        this._seekPendingMs = null;
+        this._seekBaseMs = null;
     };
 
     // playbackManager calls this unbound (playbackmanager.js maps players through it).
@@ -382,6 +410,9 @@
         if (!host || typeof host.getDeviceProfile !== 'function') {
             return Promise.reject(new Error('appHost.getDeviceProfile is unavailable'));
         }
+        // changeStream (slider seek, audio or subtitle change) starts here; a coalesced seek
+        // sent after it would restart the stream a second time.
+        self._cancelCoalescedSeek();
         // playbackManager asks for the profile right before each PlaybackInfo request.
         var during = current && current._active;
         diag()[during ? 'mark' : 'begin']('device profile requested', { retry: !!(options && options.isRetry) });
@@ -677,6 +708,7 @@
         var gen = self._token;
         window.clearTimeout(self._pollTimer);
         self._pollTimer = null;
+        self._cancelCoalescedSeek();
         // Never from inside a native callback.
         window.setTimeout(function () {
             if (gen !== token || gen !== self._token || !self._active) {
@@ -685,6 +717,7 @@
             window.clearTimeout(self._pollTimer);
             self._pollTimer = null;
             // A closed AVPlay has nothing to restore or resume when the page shows again.
+            self._closedAfterError = true;
             self._suspended = false;
             self._suspendJob = null;
             self._resumeOnShow = false;
@@ -694,7 +727,7 @@
             closed.then(function (didClose) {
                 if (didClose) {
                     ns.log.info(TAG, 'closed after error', { generation: gen });
-                    diag().mark('closed after error', { generation: gen, position: self._lastTime });
+                    diag().mark('closed after error', { generation: gen, position: self._lastTime + self._offsetMs });
                 }
             }, ignore);
             ns.avplayDisplay.deactivate(closed);
@@ -830,6 +863,11 @@
             if (self._active || !pm || typeof pm.getCurrentPlayer !== 'function' || pm.getCurrentPlayer() !== self) {
                 return;
             }
+            // A new item's onPlaybackChanging clears the item but keeps this player current;
+            // pm.stop keeps it.
+            if (typeof pm.currentItem !== 'function' || !pm.currentItem(self)) {
+                return;
+            }
             self._trigger('stopped', [{ src: null }]);
         }, 0);
     };
@@ -914,11 +952,13 @@
         ns.avplayDisplay.unblock();
     };
 
+    // play(), the retry gap and _restartAt all block for the current options, so the poster is the
+    // backdrop playbackManager passed with this play (the HTML5 player shows it as video.poster).
     AvplayPlayer.prototype._block = function () {
         var self = this;
         ns.avplayDisplay.block(function (kind) {
             self._blockedKey(kind);
-        });
+        }, (self._options || {}).backdropUrl);
     };
 
     // Back and Exit are the only keys the blocker lets through, and both end the playback.
@@ -978,7 +1018,9 @@
         if (self._timeGate) {
             return;
         }
-        self._trigger('timeupdate');
+        if (!sliderKeyDragging()) {
+            self._trigger('timeupdate');
+        }
         self._drawSubtitles();
         self._timeGate = window.setTimeout(function () {
             self._timeGate = null;
@@ -1043,6 +1085,8 @@
                 self._bufferPercent = Number(percent);
                 self._lastCallback = 'onbufferingprogress';
                 active();
+                // Shown only while a startup or restart blocker is up; display ignores it otherwise.
+                ns.avplayDisplay.setProgress(self._bufferPercent);
                 // Every quarter, so a slow buffer leaves a trail without one line per percent.
                 if (step !== before) {
                     diag().mark('buffering progress', { percent: self._bufferPercent });
@@ -1165,6 +1209,8 @@
                 ns.log.debug(TAG, 'seek ignored before the first frame');
                 return undefined;
             }
+            // An explicit position (the OSD slider) replaces arrow presses not sent yet.
+            self._cancelCoalescedSeek();
             var gen = self._token;
             self._seek(gen, Math.max(0, Number(val) - self._offsetMs)).then(null, function (err) {
                 self._commandFailed('seek', err);
@@ -1175,6 +1221,10 @@
         // stopped handler, as HTML5 keeps its own (htmlVideoPlayer/plugin.js:1985).
         if (!self._active) {
             return self._lastTime;
+        }
+        // Repeated arrow presses add up from the target, in the OSD and in _seekBy.
+        if (self._seekPendingMs !== null) {
+            return self._seekPendingMs - self._offsetMs;
         }
         // The reference allows no other AVPlay call until a seek calls back.
         if (self._seeking) {
@@ -1332,11 +1382,17 @@
             return Promise.resolve();
         }
         var gen = this._token;
+        // playbackManager ignores a stopped while changeStream's play() is pending
+        // (playbackmanager.js onPlaybackStopped, isChangingStream) and keeps this player current.
+        var changingStream = !!this._startup && (this._fromRestart || this._options.resetSubtitleOffset === false);
         var closed = this._teardown();
         ns.log.info(TAG, 'stopped', { generation: gen });
         this._phase = 'stopped';
-        diag().mark('stopped', { position: this._lastTime, generation: gen });
+        diag().mark('stopped', { position: this._lastTime + this._offsetMs, generation: gen });
         this._trigger('stopped', [{ src: null }]);
+        if (changingStream) {
+            this._deferStopReport();
+        }
         return closed;
     };
 
@@ -1347,10 +1403,13 @@
         // playbackManager gave up on the item (playbackmanager.js:3528, destroyPlayer).
         var fallback = this._fallback;
         this._fallback = null;
+        // No slider element outlives the playback.
+        sliderStep = null;
         this._cancelRestart();
         // Inactive after a startup failure, yet the retry gap may still block input.
         this._endRetryGap();
         ns.avplayDisplay.unblock();
+        resetPageTransparency();
         if (fallback) {
             this._scheduleFallback(fallback);
         }
@@ -1437,11 +1496,21 @@
         this._lastTime = Math.max(known, this._lastTime);
     };
 
-    // The target is absolute, as playbackManager's seek expects.
-    AvplayPlayer.prototype._restartAt = function (reason) {
+    // The target is absolute, as playbackManager's seek expects. Without absMs the stream
+    // restarts where it stopped; a user seek passes its own target, which may lie behind it.
+    AvplayPlayer.prototype._restartAt = function (reason, absMs) {
         var self = this;
         var gen = self._token;
-        self._updatePosition();
+        // Any restart replaces arrow presses not sent yet.
+        self._cancelCoalescedSeek();
+        var toTarget = typeof absMs === 'number';
+        if (!toTarget) {
+            self._updatePosition();
+        }
+        // Until the new stream plays, the OSD and a stop report the target.
+        if (toTarget) {
+            self._lastTime = absMs - self._offsetMs;
+        }
         var ticks = ns.time.msToTicks(self._lastTime + self._offsetMs);
         ns.log.info(TAG, 'stream restart', { reason: reason, position: ns.time.ticksToMs(ticks), generation: gen });
         diag().mark('stream restart', { reason: reason, position: ns.time.ticksToMs(ticks) });
@@ -1565,13 +1634,101 @@
 
     // AVPlay reports no duration for a progressive transcode. The media source is the version
     // playing, so its run time comes before the item's.
-    AvplayPlayer.prototype._endedEarly = function () {
+    AvplayPlayer.prototype._runTimeTicks = function () {
         var o = this._options;
-        var runTicks = (o.mediaSource && o.mediaSource.RunTimeTicks) || (o.item && o.item.RunTimeTicks);
+        return (o.mediaSource && o.mediaSource.RunTimeTicks) || (o.item && o.item.RunTimeTicks) || 0;
+    };
+
+    AvplayPlayer.prototype._endedEarly = function () {
+        var runTicks = this._runTimeTicks();
         if (!runTicks) {
             return false;
         }
         return this._lastTime + this._offsetMs < ns.time.ticksToMs(runTicks) - EARLY_END_MS;
+    };
+
+    // playbackManager hands the arrow keys and the OSD skip buttons to these when a player has
+    // them (playbackmanager.js fastForward/rewind), with the user's skip length in ms.
+    AvplayPlayer.prototype.fastForward = function (ms) {
+        this._seekBy(Number(ms));
+    };
+
+    AvplayPlayer.prototype.rewind = function (ms) {
+        this._seekBy(-Number(ms));
+    };
+
+    // Presses add up to one absolute target, sent SEEK_COALESCE_MS after the last press. Without
+    // a stream to seek (startup, restart gap, after an error) a press does nothing.
+    AvplayPlayer.prototype._seekBy = function (delta) {
+        var self = this;
+        if (!self._active || self._startup || self._restarting || self._errorFired || !isFinite(delta) || !delta) {
+            ns.log.debug(TAG, 'relative seek ignored', { generation: self._token });
+            return;
+        }
+        if (self._seekPendingMs === null) {
+            self._seekBaseMs = self.currentTime() + self._offsetMs;
+            self._seekPendingMs = self._seekBaseMs;
+        }
+        self._seekPendingMs = self._clampSeek(self._seekPendingMs + delta);
+        var gen = self._token;
+        window.clearTimeout(self._seekTimer);
+        self._seekTimer = window.setTimeout(function () {
+            self._seekTimer = null;
+            self._sendCoalescedSeek(gen);
+        }, SEEK_COALESCE_MS);
+        // Gated like playback time: each timeupdate makes playbackManager post progress.
+        self._timeupdate();
+    };
+
+    // Each press is clamped as the OSD shows it, so the next press starts from what the user sees.
+    // AVPlay reports no duration for a progressive transcode.
+    AvplayPlayer.prototype._clampSeek = function (ms) {
+        var target = ms;
+        var runTicks = this._runTimeTicks();
+        if (runTicks) {
+            // A forward press never goes back, also when the position is already past the margin.
+            target = Math.min(target, Math.max(this._seekBaseMs, ns.time.ticksToMs(runTicks) - SEEK_END_MARGIN_MS));
+        }
+        return Math.max(0, target);
+    };
+
+    // A seekable stream seeks natively; a progressive transcode restarts once on the server at
+    // the target. A user seek is no failure, so it stays out of the 60 s restart window.
+    AvplayPlayer.prototype._sendCoalescedSeek = function (gen) {
+        var self = this;
+        if (self._seekPendingMs === null) {
+            return;
+        }
+        var target = self._seekPendingMs;
+        var base = self._seekBaseMs;
+        self._seekPendingMs = null;
+        self._seekBaseMs = null;
+        if (target === base || gen !== token || gen !== self._token || !self._active ||
+            self._startup || self._restarting || self._errorFired || self._suspended || self._resumeOnShow) {
+            return;
+        }
+        diag().mark('coalesced seek', { position: target });
+        if (self.seekable()) {
+            self._seek(gen, Math.max(0, target - self._offsetMs)).then(null, function (err) {
+                self._commandFailed('seek', err);
+            });
+            return;
+        }
+        if (!self._canRestart()) {
+            ns.log.warn(TAG, 'seek dropped: no server restart available', { generation: gen });
+            return;
+        }
+        // The pause applies to the new stream; a confirmed one has already fired its event.
+        if (self._paused || self._wantPaused) {
+            var inFlight = !self._paused;
+            self._paused = false;
+            self._wantPaused = false;
+            self._pausePending = true;
+            if (inFlight) {
+                self._trigger('pause');
+            }
+        }
+        self._restartAt('seek', target);
     };
 
     // AVPlay has no fractional rate, no picture-in-picture and no second subtitle surface.
@@ -2046,7 +2203,9 @@
     AvplayPlayer.prototype._hidden = function () {
         var self = this;
         var gen = self._token;
-        if (self._suspended || self._resumeOnShow) {
+        // A seek while suspended would restart a stream nobody sees.
+        self._cancelCoalescedSeek();
+        if (self._closedAfterError || self._suspended || self._resumeOnShow) {
             return;
         }
         var api = nativeApi();
@@ -2083,6 +2242,9 @@
     AvplayPlayer.prototype._visible = function () {
         var self = this;
         var gen = self._token;
+        if (self._closedAfterError) {
+            return;
+        }
         if (self._suspended) {
             self._suspended = false;
             var job = self._suspendJob;
@@ -2237,6 +2399,61 @@
             return undefined;
         }
         return doc.querySelector(selector);
+    }
+
+    // On the TV layout Left/Right step the OSD slider, which sends one seek 1 s after the last
+    // step (emby-slider.js keyboardDragging). The OSD rewrites the slider value on each timeupdate
+    // and checks only mouse dragging (video/index.js updateTimeDisplay), so each step would be undone.
+    // emby-slider.js fires input on every keyboard step; capture sees it before any page handler.
+    function listenSliderSteps() {
+        var doc = window.document;
+        if (sliderStepsHeard || !doc || typeof doc.addEventListener !== 'function') {
+            return;
+        }
+        sliderStepsHeard = true;
+        doc.addEventListener('input', function (e) {
+            var el = e && e.target;
+            if (el && el.keyboardDragging === true && el.classList && el.classList.contains('osdPositionSlider')) {
+                sliderStep = { el: el, at: now() };
+            }
+        }, true);
+    }
+
+    // Only the focused slider counts: both TV paths focus it, and a cached video page keeps its
+    // own slider in the document.
+    function sliderKeyDragging() {
+        var stepped = sliderStep;
+        if (!stepped || now() - stepped.at >= SLIDER_STEP_HOLD_MS) {
+            return false;
+        }
+        try {
+            return window.document.activeElement === stepped.el && stepped.el.keyboardDragging === true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function removeClass(el, name) {
+        if (el && el.classList) {
+            el.classList.remove(name);
+        }
+    }
+
+    // The video page sets backdrop transparency Full and never resets it; HTML5's destroy does
+    // (htmlVideoPlayer plugin.js:963-970, backdrop.js:288-307). Left set, the page shows white.
+    function resetPageTransparency() {
+        var doc = window.document;
+        if (!doc) {
+            return;
+        }
+        try {
+            removeClass(doc.documentElement, 'transparentDocument');
+            removeClass(query('.backgroundContainer'), 'backgroundContainer-transparent');
+            removeClass(query('.backdropContainer'), 'hide');
+            removeClass(doc.body, 'hide-scroll');
+        } catch (e) {
+            ns.log.warn(TAG, 'page transparency reset failed', { error: e && e.name });
+        }
     }
 
     function html5VideoActive() {

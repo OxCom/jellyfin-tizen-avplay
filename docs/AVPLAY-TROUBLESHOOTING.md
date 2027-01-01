@@ -38,8 +38,16 @@ first of these:
 A start found by polling has already seen time rise, so it turns transparent at once. The
 timeline marks the moment as `picture shown` with the reason.
 
-From a fullscreen `play()` until that moment, a dark layer at 60 % opacity covers the page
-(`avplay-blocker`, `src/avplay/display.js`, `block`). Extra actions during startup can crash
+From a fullscreen `play()` until that moment, a full-screen layer covers the page
+(`avplay-blocker`, `src/avplay/display.js`, `block`). It shows the item's backdrop
+(`backdropUrl` from playbackManager), as the HTML5 player does with `video.poster`. Without a
+backdrop the poster is plain black. A gradient runs from black at the bottom to clear at 45 %
+height, so most of the poster stays visible. Our own loader sits in that band: a spinning ring
+and "Loading", with the AVPlay buffering percent below 100 once `onbufferingprogress` reports one.
+The class `avplay-loading` on `<html>` hides jellyfin-web's `.docspinner` meanwhile
+(`src/avplay/loading.css`). A restart and the retry gap keep the backdrop already shown, though
+playbackManager picks a random backdrop for each new stream.
+Extra actions during startup can crash
 the app. So the layer swallows every key, media keys included, and all mouse, pointer, touch
 and wheel events. Back (10009, Escape, Backspace) and Stop (413) stop
 the playback and close AVPlay, and the page underneath stays. When the Exit key (10182) reaches
@@ -73,11 +81,33 @@ stays pending: playbackManager's error retry plays the item as the restart, with
 for it. A second early stream end inside the one-minute window raises `NETWORK_ERROR` instead of
 stopping, so playbackManager does not treat the cut as the end of the item.
 
+On the TV layout with the OSD hidden, Left and Right step jellyfin-web's OSD position slider.
+The slider collects steps and seeks once, 1 s after the last step. The OSD rewrites the slider
+value on every `timeupdate` and ignores keyboard steps in progress, so each step was undone. The
+player therefore fires no `timeupdate` while the focused `.osdPositionSlider` reports
+`keyboardDragging`, until 1.5 s after its last keyboard step. jellyfin-web can leave that flag
+set after a step on another slider; progress reports resume 1.5 s after the last real step.
+
+The OSD skip buttons, media keys, and Left and Right while the OSD has focus elsewhere call the
+player's `fastForward` and `rewind`. The player collects these presses for 1 s after the last
+one and sends one seek to the sum. On a seekable stream that is one native seek. On a
+progressive transcode it is one server restart at the target, marked `coalesced seek` and
+`stream restart` with reason `seek`. Presses that add up to no move send nothing.
+
+This restart does not count toward the once-per-minute limit, and a pause stays in place. Each
+press stops 5 s before the run time and never goes below 0, so the next press starts from the
+position the OSD shows. Presses during startup or a restart
+do nothing. A slider seek, an audio or subtitle change, or hiding the app drops presses not yet
+sent.
+
 ## Releasing AVPlay
 
 The player closes AVPlay first. It removes the `<object type="application/avplayer">` only after
 that close has finished, while the page turns opaque and input is released at once. A play that
 starts before the old close finished keeps the object.
+
+Every `destroy()` resets the page transparency that jellyfin-web's video page sets and never
+clears, as jellyfin-web's HTML5 player does; without it the film overview showed on white.
 
 After `playing`, every error the player raises also closes AVPlay on the next tick. That covers a
 native error, a stall, a failed restart, a failed restore and a refused early stream end. The

@@ -110,7 +110,7 @@ test('a failed activate over an object still awaiting its close leaves that obje
     display.deactivate(closedA.promise);
     assert.throws(() => display.activate(() => { throw new Error('rect'); }));
     assert.equal(objects(body).length, 1);
-    // The player's failure path deactivates without a close of its own.
+    // deactivate() without a close promise, as play() calls it when activation fails.
     display.deactivate();
     assert.equal(objects(body).length, 1);
     closedA.resolve();
@@ -330,7 +330,7 @@ function loadBlocking() {
         return listeners.filter((l) => types.indexOf(l.type) >= 0);
     }
     return { display: ctx.JellyfinTizen.avplayDisplay, listeners: listeners, docListeners: docListeners,
-        send: send, blockers: blockers, ofTypes: ofTypes };
+        send: send, blockers: blockers, ofTypes: ofTypes, ctxRoot: doc.documentElement };
 }
 
 const KEY_TYPES = ['keydown', 'keyup', 'keypress'];
@@ -340,7 +340,7 @@ const NON_PASSIVE = ['touchstart', 'touchmove', 'touchend', 'wheel'];
 const BLOCKED_KEYS = [13, 37, 38, 39, 40, 19, 412, 415, 417, 10232, 10233, 10252, 48, 403];
 const BACK_KEYS = [[10009, ''], [27, 'Escape'], [8, 'Backspace'], [0, 'Back'], [413, ''], [0, 'MediaStop']];
 
-test('block adds one full-screen dim layer above the page and below the spinner', () => {
+test('block adds one full-screen layer above the page and below the spinner, with no dim', () => {
     const b = loadBlocking();
     b.display.block();
     b.display.block();
@@ -351,7 +351,7 @@ test('block adds one full-screen dim layer above the page and below the spinner'
     assert.equal(el.style.top, '0');
     assert.equal(el.style.width, '100%');
     assert.equal(el.style.height, '100%');
-    assert.equal(el.style.background, 'rgba(0, 0, 0, 0.6)');
+    assert.equal(el.style.background, undefined);
     assert.equal(el.style.pointerEvents, 'auto');
     // jellyfin-web's .docspinner sits at 9999999 (components/loading/loading.scss).
     assert.ok(Number(el.style.zIndex) < 9999999);
@@ -543,4 +543,183 @@ test('a new block replaces the key guard', (t) => {
     b.send('keydown', 10009);
     assert.deepEqual(seen, ['back']);
     b.display.unblock();
+});
+
+function layers(b) {
+    const el = b.blockers()[0];
+    return { el: el, poster: el.children[0], gradient: el.children[1], loader: el.children[2] };
+}
+
+function label(b) {
+    return layers(b).loader.children[1].textContent;
+}
+
+test('the blocker holds a poster, a gradient and a loader, in that order', () => {
+    const b = loadBlocking();
+    b.display.block();
+    const l = layers(b);
+    assert.deepEqual(l.el.children.map((c) => c.className), ['avplay-poster', 'avplay-gradient', 'avplay-loader']);
+    [l.poster, l.gradient].forEach((c) => {
+        assert.equal(c.style.position, 'absolute', c.className);
+        assert.equal(c.style.left, '0', c.className);
+        assert.equal(c.style.top, '0', c.className);
+        assert.equal(c.style.width, '100%', c.className);
+        assert.equal(c.style.height, '100%', c.className);
+    });
+    assert.equal(l.poster.style.backgroundColor, '#000');
+    assert.equal(l.poster.style.backgroundSize, 'cover');
+    assert.equal(l.poster.style.backgroundPosition, 'center');
+    assert.equal(l.poster.style.backgroundImage, '');
+    // The gradient itself is a class rule in loading.css, so the prefixed and unprefixed forms both exist.
+    assert.equal(l.loader.style.position, 'absolute');
+    assert.equal(l.loader.style.left, '0');
+    assert.equal(l.loader.style.width, '100%');
+    assert.equal(l.loader.style.bottom, '8%');
+    assert.equal(l.loader.style.textAlign, 'center');
+    assert.deepEqual(l.loader.children.map((c) => c.className), ['avplay-loader-ring', 'avplay-loader-label']);
+    assert.equal(label(b), 'Loading');
+});
+
+test('a poster URL becomes the poster layer background', () => {
+    const b = loadBlocking();
+    b.display.block(null, 'http://host/Items/1/Images/Backdrop/0?maxWidth=1920');
+    assert.equal(layers(b).poster.style.backgroundImage, 'url("http://host/Items/1/Images/Backdrop/0?maxWidth=1920")');
+});
+
+test('the poster URL is escaped for a CSS string', () => {
+    const b = loadBlocking();
+    b.display.block(null, 'http://h/a"b(c)d\\e\'f\ng\rh\fi');
+    assert.equal(layers(b).poster.style.backgroundImage, 'url("http://h/a\\"b\\(c\\)d\\\\e\\\'fghi")');
+});
+
+test('an empty or non-string poster URL leaves a plain black poster layer', () => {
+    [undefined, null, '', 42, {}].forEach((url) => {
+        const b = loadBlocking();
+        b.display.block(null, url);
+        assert.equal(layers(b).poster.style.backgroundImage, '', String(url));
+        assert.equal(layers(b).poster.style.backgroundColor, '#000');
+    });
+});
+
+// playbackManager picks a random backdrop for each stream (a restart too), so the image would
+// switch mid-load.
+test('a second block keeps the poster in place and restarts the label', () => {
+    const b = loadBlocking();
+    b.display.block(null, 'http://h/a.jpg');
+    const first = b.blockers()[0];
+    b.display.setProgress(50);
+    b.display.block(null, 'http://h/b.jpg');
+    assert.equal(b.blockers().length, 1);
+    assert.equal(b.blockers()[0], first);
+    assert.equal(layers(b).poster.style.backgroundImage, 'url("http://h/a.jpg")');
+    assert.equal(label(b), 'Loading');
+    b.display.block(null);
+    assert.equal(layers(b).poster.style.backgroundImage, 'url("http://h/a.jpg")');
+});
+
+test('a second block sets a poster when the first had none', () => {
+    const b = loadBlocking();
+    b.display.block(null);
+    b.display.block(null, 'http://h/b.jpg');
+    assert.equal(layers(b).poster.style.backgroundImage, 'url("http://h/b.jpg")');
+});
+
+test('the html carries avplay-loading only while blocked', () => {
+    const b = loadBlocking();
+    const html = () => b.ctxRoot.classList.contains('avplay-loading');
+    assert.equal(html(), false);
+    b.display.block();
+    assert.equal(html(), true);
+    b.display.unblock();
+    assert.equal(html(), false);
+    b.display.activate();
+    b.display.block();
+    b.display.deactivate();
+    assert.equal(html(), false);
+});
+
+test('a handled Back drops avplay-loading while the key guard still runs', () => {
+    const b = loadBlocking();
+    let during = null;
+    b.display.block(function () {
+        during = b.ctxRoot.classList.contains('avplay-loading');
+        b.display.unblock();
+    });
+    b.send('keydown', 10009);
+    assert.equal(during, true);
+    assert.equal(b.ofTypes(KEY_TYPES).length, KEY_TYPES.length);
+    assert.equal(b.ctxRoot.classList.contains('avplay-loading'), false);
+    b.send('keyup', 10009);
+    assert.equal(b.ctxRoot.classList.contains('avplay-loading'), false);
+});
+
+test('setProgress shows a rounded, bounded percent and null goes back to Loading', () => {
+    const b = loadBlocking();
+    b.display.block();
+    b.display.setProgress(45);
+    assert.equal(label(b), 'Loading 45%');
+    b.display.setProgress(44.6);
+    assert.equal(label(b), 'Loading 45%');
+    // A full buffer still waits for the picture (up to the 10 s reveal backstop).
+    b.display.setProgress(100);
+    assert.equal(label(b), 'Loading');
+    b.display.setProgress(99.6);
+    assert.equal(label(b), 'Loading');
+    b.display.setProgress(99.4);
+    assert.equal(label(b), 'Loading 99%');
+    b.display.setProgress(150);
+    assert.equal(label(b), 'Loading');
+    b.display.setProgress(-3);
+    assert.equal(label(b), 'Loading 0%');
+    b.display.setProgress(null);
+    assert.equal(label(b), 'Loading');
+    b.display.setProgress('x');
+    assert.equal(label(b), 'Loading');
+});
+
+test('setProgress without a blocker does nothing, and unblock clears the progress', () => {
+    const b = loadBlocking();
+    b.display.setProgress(30);
+    b.display.block();
+    assert.equal(label(b), 'Loading');
+    b.display.setProgress(60);
+    b.display.unblock();
+    b.display.setProgress(70);
+    b.display.block();
+    assert.equal(label(b), 'Loading');
+});
+
+// Keyframes nest braces, so they are checked as text and stripped before the rule parse.
+const KEYFRAMES = /@(-webkit-)?keyframes\s+[\w-]+\s*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g;
+
+function loadingRules(css) {
+    const rules = {};
+    parseCss(css.replace(/\/\*[\s\S]*?\*\//g, '').replace(KEYFRAMES, '')).forEach((r) => {
+        r.selectors.forEach((sel) => { rules[sel] = r.body.replace(/\s+/g, ' '); });
+    });
+    return rules;
+}
+
+test('loading.css hides the jellyfin-web spinner while avplay-loading is set and styles only our layers', () => {
+    const css = fs.readFileSync('src/avplay/loading.css', 'utf8');
+    const rules = loadingRules(css);
+    assert.equal(rules['.avplay-loading .docspinner'], 'display: none !important;');
+    Object.keys(rules).forEach((sel) => {
+        assert.ok(sel === '.avplay-loading .docspinner' || /^\.avplay-(gradient|loader-ring|loader-label)$/.test(sel), sel);
+    });
+    // WebKit 538 may need the prefixed form; each browser keeps the last declaration it can parse.
+    const g = rules['.avplay-gradient'];
+    const prefixed = g.indexOf('background: -webkit-linear-gradient(bottom,');
+    const plain = g.indexOf('background: linear-gradient(to top,');
+    assert.ok(prefixed >= 0 && plain > prefixed, g);
+    const ring = rules['.avplay-loader-ring'];
+    assert.ok(/-webkit-animation: avplay-loader-spin /.test(ring), ring);
+    assert.ok(/(^|; )animation: avplay-loader-spin /.test(ring), ring);
+    assert.equal((css.match(KEYFRAMES) || []).map((k) => k.split('{')[0].trim()).sort().join('|'),
+        '@-webkit-keyframes avplay-loader-spin|@keyframes avplay-loader-spin');
+});
+
+test('the manifest loads loading.css right after avplay.css', () => {
+    const manifest = JSON.parse(fs.readFileSync('src/manifest.json', 'utf8'));
+    assert.equal(manifest.indexOf('avplay/loading.css'), manifest.indexOf('avplay/avplay.css') + 1);
 });

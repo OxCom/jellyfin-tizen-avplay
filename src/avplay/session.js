@@ -320,8 +320,12 @@
                     self._call('open', [url]);
                 } catch (e) {
                     // Best effort: a partly allocated native player must not survive a failed open.
-                    self._tryCall('close');
-                    self._tracked = 'NONE';
+                    // A close that fails too leaves the session tracked open, so a later close
+                    // tries again; a close that works sets NONE itself.
+                    if (!self._tryCall('close')) {
+                        self._tracked = 'IDLE';
+                    }
+                    self._startCooldown(OPEN_AFTER_CLOSE_MS);
                     throw e;
                 }
                 self._call('setListener', [self._wrapListener(listener || {}, gen)]);
@@ -533,9 +537,14 @@
         self._invalidate();
         if (self._inCallback > 0) {
             return self._enqueue(function () {
-                return new Promise(function (resolve) {
+                return new Promise(function (resolve, reject) {
+                    // A throw here must settle the job, or the queue behind it never runs.
                     window.setTimeout(function () {
-                        resolve(self._closeNative());
+                        try {
+                            resolve(self._closeNative());
+                        } catch (e) {
+                            reject(toError(e));
+                        }
                     }, 0);
                 });
             }, true);

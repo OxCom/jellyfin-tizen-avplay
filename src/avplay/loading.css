@@ -1,0 +1,40 @@
+/* While the AVPlay startup blocker shows its own loader, jellyfin-web's spinner would sit on top of it. */
+.avplay-loading .docspinner {
+    display: none !important;
+}
+
+/* Black at the bottom, clear from 45 % up, so the poster stays visible. WebKit 538 may need the prefix. */
+.avplay-gradient {
+    background: -webkit-linear-gradient(bottom, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0) 45%);
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0) 45%);
+}
+
+.avplay-loader-ring {
+    display: inline-block;
+    box-sizing: border-box;
+    width: 6vh;
+    height: 6vh;
+    border: 0.6vh solid rgba(255, 255, 255, 0.25);
+    border-top-color: #00a4dc;
+    border-radius: 50%;
+    -webkit-animation: avplay-loader-spin 1s linear infinite;
+    animation: avplay-loader-spin 1s linear infinite;
+}
+
+.avplay-loader-label {
+    margin-top: 1.5vh;
+    color: #fff;
+    font-size: 3vh;
+}
+
+@-webkit-keyframes avplay-loader-spin {
+    to {
+        -webkit-transform: rotate(360deg);
+    }
+}
+
+@keyframes avplay-loader-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}

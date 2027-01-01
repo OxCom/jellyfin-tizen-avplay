@@ -45,16 +45,19 @@ function createXhrFactory() {
 
 const URL_SECRET = 'http://10.0.0.5:8096/Videos/abc123/stream.mkv?Static=true&api_key=SECRET&PlaySessionId=PSID';
 
+function fakeClassList() {
+    let classes = [];
+    return {
+        add(c) { if (classes.indexOf(c) < 0) classes.push(c); },
+        remove(c) { classes = classes.filter((x) => x !== c); },
+        contains(c) { return classes.indexOf(c) >= 0; }
+    };
+}
+
 function documentWithRoot() {
     const doc = createDocumentStub();
-    let classes = [];
-    doc.documentElement = {
-        classList: {
-            add(c) { if (classes.indexOf(c) < 0) classes.push(c); },
-            remove(c) { classes = classes.filter((x) => x !== c); },
-            contains(c) { return classes.indexOf(c) >= 0; }
-        }
-    };
+    doc.documentElement = { classList: fakeClassList() };
+    doc.body.classList = fakeClassList();
     doc.createTextNode = function (text) { return { nodeType: 3, textContent: String(text) }; };
     // The shared stub has no firstChild, which the overlay needs to replace its text.
     const makeElement = doc.createElement;
@@ -628,6 +631,67 @@ test('destroy after stop is a no-op', async (t) => {
     assert.deepEqual(s.m.illegal, []);
 });
 
+// The state jellyfin-web's video page leaves behind: setBackdropTransparency(Full) from
+// backdrop.js, plus hide-scroll on body. withContainers: false leaves both containers absent.
+function seedTransparentPage(s, withContainers) {
+    const doc = s.ctx.document;
+    const containers = {};
+    if (withContainers !== false) {
+        containers['.backgroundContainer'] = { classList: fakeClassList() };
+        containers['.backdropContainer'] = { classList: fakeClassList() };
+        containers['.backgroundContainer'].classList.add('backgroundContainer-transparent');
+        containers['.backdropContainer'].classList.add('hide');
+    }
+    doc.querySelector = function (selector) {
+        return Object.prototype.hasOwnProperty.call(containers, selector) ? containers[selector] : null;
+    };
+    doc.documentElement.classList.add('transparentDocument');
+    doc.body.classList.add('hide-scroll');
+    return containers;
+}
+
+function assertPageOpaque(s, containers) {
+    const doc = s.ctx.document;
+    assert.equal(doc.documentElement.classList.contains('transparentDocument'), false);
+    assert.equal(doc.body.classList.contains('hide-scroll'), false);
+    if (containers['.backgroundContainer']) {
+        assert.equal(containers['.backgroundContainer'].classList.contains('backgroundContainer-transparent'), false);
+        assert.equal(containers['.backdropContainer'].classList.contains('hide'), false);
+    }
+}
+
+// htmlVideoPlayer destroy() resets it (plugin.js:963-970); the video page never does.
+test('destroy after playback resets the page transparency the video page set', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    const containers = seedTransparentPage(s);
+    await s.player.destroy();
+    assertPageOpaque(s, containers);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+// Back: playbackManager stops the player, then destroys it in onPlaybackStopped (:3588).
+test('destroy on a player already stopped still resets the page transparency', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    const containers = seedTransparentPage(s);
+    await s.player.stop();
+    await settle();
+    assert.equal(s.ctx.document.documentElement.classList.contains('transparentDocument'), true);
+    s.player.destroy();
+    assertPageOpaque(s, containers);
+});
+
+test('destroy resets the page transparency when the containers are missing', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    await s.player.stop();
+    await settle();
+    const containers = seedTransparentPage(s, false);
+    assert.doesNotThrow(() => s.player.destroy());
+    assertPageOpaque(s, containers);
+});
+
 test('stream completion fires stopped once', async (t) => {
     const s = await setup(t);
     await startPlayback(s);
@@ -966,6 +1030,15 @@ async function setupFallback(t, opts) {
     s.t = t;
     return s;
 }
+
+test('destroy after playbackManager gives up on a failed startup resets the page transparency', async (t) => {
+    const s = await setupFallback(t);
+    const containers = seedTransparentPage(s);
+    await failTwiceAndGiveUp(s, ITEM);
+    assertPageOpaque(s, containers);
+    t.mock.timers.tick(1);
+    assert.deepEqual(s.m.illegal, []);
+});
 
 test('startup failure twice triggers exactly one replay with html5 eligible', async (t) => {
     const s = await setupFallback(t);
@@ -1903,6 +1976,24 @@ test('an error while paused for hiding does not resume the closed AVPlay on visi
     assert.equal(count(s.m, 'play'), plays);
     const errors = s.ctx.JellyfinTizen.diagnostics.errors().map((e) => e.event);
     assert.equal(errors.indexOf('unpause failed'), -1);
+});
+
+test('after the close on error, hiding and showing the page touch neither AVPlay nor the pause state', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    t.mock.timers.tick(0);
+    await settle();
+    const calls = s.m.calls.length;
+    setHidden(s, true);
+    await settle();
+    setHidden(s, false);
+    await settle();
+    assert.equal(s.m.calls.length, calls);
+    assert.equal(fired(s, 'pause').length, 0);
+    assert.equal(fired(s, 'unpause').length, 0);
+    const errors = s.ctx.JellyfinTizen.diagnostics.errors().map((e) => e.event);
+    assert.equal(errors.filter((e) => /^(suspend|pause|unpause|restore) failed$/.test(e)).length, 0);
 });
 
 test('a failed restore closes AVPlay on the next tick', async (t) => {
@@ -3622,8 +3713,8 @@ function releaseKey(s, keyCode, key) {
 }
 
 // A fullscreen restart driven up to the point where playbackManager must play the new stream.
-async function restartFullscreen(s) {
-    await startPlayback(s, FS_PROGRESSIVE);
+async function restartFullscreen(s, options) {
+    await startPlayback(s, options || FS_PROGRESSIVE);
     s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
     assert.equal(revealed(s), true);
     assert.equal(isUnblocked(s), true);
@@ -3857,6 +3948,60 @@ test('a restart blocks input until the new stream shows', async (t) => {
     assert.equal(isUnblocked(s), true);
 });
 
+const POSTER = 'http://host/Items/item-1/Images/Backdrop/0?maxWidth=1920';
+
+function blockerView(s) {
+    const el = s.ctx.document.body.children.filter((c) => c.className === 'avplay-blocker')[0];
+    return el && { poster: el.children[0].style.backgroundImage, label: el.children[2].children[1].textContent };
+}
+
+function loadingClass(s) {
+    return s.ctx.document.documentElement.classList.contains('avplay-loading');
+}
+
+test('a fullscreen play shows its backdropUrl as the blocker poster until the picture shows', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', fullscreen: true, backdropUrl: POSTER });
+    assert.deepEqual(blockerView(s), { poster: 'url("' + POSTER + '")', label: 'Loading' });
+    assert.equal(loadingClass(s), true);
+    await settle();
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 40);
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(isUnblocked(s), true);
+    assert.equal(loadingClass(s), false);
+});
+
+test('a fullscreen play without backdropUrl shows a black poster', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', fullscreen: true });
+    assert.deepEqual(blockerView(s), { poster: '', label: 'Loading' });
+});
+
+test('buffering progress during startup shows in the loader label and stops with the blocker', async (t) => {
+    const s = await setup(t);
+    s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay', fullscreen: true, backdropUrl: POSTER });
+    await settle();
+    s.m.fire('onbufferingprogress', 45);
+    assert.equal(blockerView(s).label, 'Loading 45%');
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', 40);
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(isUnblocked(s), true);
+    s.m.fire('onbufferingprogress', 60);
+    assert.equal(blockerView(s), undefined);
+});
+
+test('a restart blocks with the poster of the play it restarts', async (t) => {
+    const s = await setupRestart(t);
+    await restartFullscreen(s, Object.assign({ backdropUrl: POSTER }, FS_PROGRESSIVE));
+    assert.equal(isBlocked(s), true);
+    assert.deepEqual(blockerView(s), { poster: 'url("' + POSTER + '")', label: 'Loading' });
+    assert.equal(loadingClass(s), true);
+});
+
 test('a restart of a playback that is not fullscreen does not block', async (t) => {
     const s = await setupRestart(t);
     await startPlayback(s, PROGRESSIVE);
@@ -3938,6 +4083,13 @@ test('a fullscreen startup failure that may be retried keeps the blocker and the
     assert.equal(isBlocked(s), true);
     s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
     assert.equal(isUnblocked(s), true);
+});
+
+test('the retry gap keeps the poster of the play that failed', async (t) => {
+    const s = await setupFallback(t);
+    await failStartup(s, ITEM, { fullscreen: true, backdropUrl: POSTER });
+    assert.equal(isBlocked(s), true);
+    assert.equal(blockerView(s).poster, 'url("' + POSTER + '")');
 });
 
 test('the retry gap ends after 30 s without a play', async (t) => {
@@ -4193,8 +4345,15 @@ test('the cancelled retry mark still holds just before 30 s', async (t) => {
 
 // playbackManager ignores a stop while it changes the stream (onPlaybackStopped returns on
 // isChangingStream) and keeps the player as current; a handled stop removes it.
+// pm.stop keeps the current item; a new item's onPlaybackChanging clears it (holds.item = null).
 function holdCurrentPlayer(s, holds) {
     s.deps.playbackManager.getCurrentPlayer = function () { return holds.player; };
+    s.deps.playbackManager.currentItem = function (player) {
+        if (!player || player !== holds.player || holds.item === null) {
+            return null;
+        }
+        return holds.item || { Id: 'item-1' };
+    };
 }
 
 test('Back in the restart gap while playbackManager ignores the stop reports one stop after the late play', async (t) => {
@@ -4239,5 +4398,509 @@ test('a cancelled late restart reports no stop once a new playback is active', a
     assert.deepEqual(await outcome(s.player.play(Object.assign({}, FS_RESTARTED))), { ok: true });
     s.player.play(Object.assign({}, OTHER_STREAM, { fullscreen: true }));
     t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+// The OSD skip buttons and media keys call fastForward/rewind (playbackmanager.js
+// fastForward/rewind); presses within 1 s are one seek.
+const SEEKABLE_ITEM = { url: URL_SECRET, playMethod: 'DirectPlay', item: { Id: 'item-1', RunTimeTicks: RUNTIME_TICKS } };
+
+function timeupdates(s) {
+    return fired(s, 'timeupdate').length;
+}
+
+test('five quick fastForward presses on a progressive transcode restart the stream once at the sum', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    for (let i = 0; i < 5; i++) {
+        s.player.fastForward(30000);
+        s.t.mock.timers.tick(200);
+    }
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    // playbackManager adds the 30 s offset to the getter: 35 s + 150 s absolute.
+    assert.equal(s.player.currentTime(), 155000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 1850000000);
+    assert.equal(s.seeks[0][1], s.player);
+    assert.deepEqual(seekTargets(s.m), []);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('quick presses fire timeupdate at most once per 250 ms', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.t.mock.timers.tick(1000);
+    const before = timeupdates(s);
+    for (let i = 0; i < 10; i++) {
+        s.player.fastForward(30000);
+        s.t.mock.timers.tick(50);
+    }
+    // 10 presses in 500 ms.
+    assert.ok(timeupdates(s) - before <= 2, 'timeupdates: ' + (timeupdates(s) - before));
+    assert.equal(s.player.currentTime(), 300000);
+});
+
+test('a coalesced seek waits 1 s after the last press', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(900);
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(900);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    s.t.mock.timers.tick(100);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+});
+
+test('rewind below the start of the item seeks to 0', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.rewind(60000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 0);
+});
+
+test('fastForward past the end stops 5 s before the run time', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    const runMs = RUNTIME_TICKS / 10000;
+    // 50 s before the end of the item; the stream starts 30 s in.
+    s.m.setCurrentTime(runMs - 50000 - 30000);
+    s.player.fastForward(30000);
+    // 20 s before the end: short of the 5 s margin, so not clamped.
+    assert.equal(s.player.currentTime(), runMs - 20000 - 30000);
+    s.player.fastForward(30000);
+    assert.equal(s.player.currentTime(), runMs - 5000 - 30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], RUNTIME_TICKS - 50000000);
+});
+
+test('quick fastForward presses on a seekable stream make one native seek to the sum', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, SEEKABLE_ITEM);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    s.player.fastForward(30000);
+    s.player.rewind(10000);
+    await settle();
+    assert.deepEqual(seekTargets(s.m), []);
+    assert.equal(s.player.currentTime(), 55000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.deepEqual(seekTargets(s.m), [55000]);
+    s.m.resolveSeek();
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.equal(s.player.currentTime(), 55000);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('presses that add up to no move send no seek', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    s.player.rewind(30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.equal(s.player.currentTime(), 5000);
+});
+
+test('stop before the coalesced seek fires drops the pending target', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    assert.equal(s.player.currentTime(), 35000);
+    s.player.stop();
+    // The last played position, not the unsent target.
+    assert.equal(s.player.currentTime(), 5000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.deepEqual(seekTargets(s.m), []);
+});
+
+test('a new play drops a pending coalesced seek', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.player.fastForward(30000);
+    await startPlayback(s, { url: 'http://host/videos/2/stream.mkv', playMethod: 'DirectPlay', item: { Id: 'item-2' } });
+    s.m.setCurrentTime(1000);
+    assert.equal(s.player.currentTime(), 1000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.deepEqual(seekTargets(s.m), []);
+});
+
+test('a native error drops a pending coalesced seek', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, SEEKABLE_ITEM);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(fired(s, 'error').length, 1);
+    assert.equal(s.player.currentTime(), 5000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.deepEqual(seekTargets(s.m), []);
+});
+
+test('a stream change by playbackManager drops a pending coalesced seek', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    // changeStream asks for the profile before its PlaybackInfo request (audio change, slider seek).
+    await s.player.getDeviceProfile(PROGRESSIVE.item);
+    assert.equal(s.player.currentTime(), 5000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+});
+
+test('hiding the app drops a pending coalesced seek, and a press while hidden sends nothing', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    setHidden(s, true);
+    await settle();
+    assert.equal(s.player.currentTime(), 5000);
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+});
+
+test('fastForward during startup is ignored without throwing', async (t) => {
+    const s = await setupRestart(t);
+    const p = outcome(s.player.play(Object.assign({}, PROGRESSIVE)));
+    await settle();
+    await passCloseWait(s, 0);
+    assert.doesNotThrow(() => s.player.fastForward(30000));
+    assert.doesNotThrow(() => s.player.rewind(30000));
+    s.m.resolvePrepare();
+    await settle();
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime());
+    assert.deepEqual(await p, { ok: true });
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+    assert.deepEqual(seekTargets(s.m), []);
+});
+
+test('fastForward during the restart gap is ignored', async (t) => {
+    const s = await setupRestart(t);
+    await restartOnError(s);
+    const position = s.player.currentTime();
+    s.player.fastForward(30000);
+    assert.equal(s.player.currentTime(), position);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+});
+
+test('a coalesced seek while paused restarts the stream and pauses the new one', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.m.setCurrentTime(5000);
+    s.player.pause();
+    await settle();
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 650000000);
+    assert.equal(s.player.paused(), true);
+    assert.equal(fired(s, 'pause').length, 1);
+    assert.equal(fired(s, 'unpause').length, 0);
+    await startPlayback(s, RESTARTED);
+    await settle();
+    assert.equal(count(s.m, 'pause'), 2);
+    assert.equal(s.player.paused(), true);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a coalesced seek does not count toward the 60 s failure restart window', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    await startPlayback(s, RESTARTED);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    assert.equal(s.seeks.length, 2);
+    assert.equal(fired(s, 'error').length, 0);
+});
+
+test('an absolute seek replaces a pending coalesced seek', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, SEEKABLE_ITEM);
+    s.m.setCurrentTime(5000);
+    s.player.fastForward(30000);
+    s.player.currentTime(10000);
+    assert.equal(s.player.currentTime(), 10000);
+    await settle();
+    assert.deepEqual(seekTargets(s.m), [10000]);
+    s.m.resolveSeek();
+    await settle();
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.deepEqual(seekTargets(s.m), [10000]);
+    assert.equal(s.player.currentTime(), 10000);
+});
+
+test('an arrow key during the restart of a coalesced seek is swallowed and seeks nothing more', async (t) => {
+    const s = await setupRestart(t);
+    const stops = recordStops(s);
+    await startPlayback(s, FS_PROGRESSIVE);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(isUnblocked(s), true);
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(isBlocked(s), true);
+    const ev = pressKey(s, 39, 'ArrowRight');
+    assert.equal(ev.stopped, true);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(stops.length, 0);
+    assert.equal(isBlocked(s), true);
+});
+
+test('a rewind at the start of the item sends no seek', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, Object.assign({}, PROGRESSIVE, { playerStartPositionTicks: 0, transcodingOffsetTicks: 0 }));
+    s.m.setCurrentTime(0);
+    s.player.rewind(10000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 0);
+});
+
+// jellyfin-web's OSD slider collects arrow steps itself (emby-slider.js keyboardDragging), but
+// the OSD rewrites the slider value on each timeupdate (video/index.js updateTimeDisplay).
+// Both TV paths focus the slider (showOsd(nowPlayingPositionSlider)); each step fires input.
+function osdSlider(dragging) {
+    const el = { keyboardDragging: dragging, classList: fakeClassList() };
+    el.classList.add('osdPositionSlider');
+    return el;
+}
+
+function focus(s, el) {
+    s.ctx.document.activeElement = el;
+}
+
+// A keyboard step as emby-slider.js makes it: keyboardDragging set, then an input event.
+function step(s, el) {
+    el.keyboardDragging = true;
+    const ev = { type: 'input', target: el };
+    s.ctx.document.listeners.filter((l) => l.type === 'input').forEach((l) => l.fn(ev));
+}
+
+async function sliderSetup(t) {
+    const s = await setup(t);
+    s.clock = fakeClock(s);
+    await startPlayback(s);
+    s.t.mock.timers.tick(1000);
+    return s;
+}
+
+// One playtime every 300 ms, past the 250 ms gate; returns the timeupdates they fired.
+function playtimes(s, n, each) {
+    const before = timeupdates(s);
+    for (let i = 0; i < n; i++) {
+        if (each) {
+            each();
+        }
+        s.m.fire('oncurrentplaytime', s.clock.now % 100000);
+        s.clock.now += 300;
+        s.t.mock.timers.tick(300);
+    }
+    return timeupdates(s) - before;
+}
+
+test('no timeupdate while the focused OSD slider takes keyboard steps, also for 3 s', async (t) => {
+    const s = await sliderSetup(t);
+    const slider = osdSlider(false);
+    focus(s, slider);
+    assert.equal(playtimes(s, 10, () => step(s, slider)), 0);
+    slider.keyboardDragging = false;
+    assert.equal(playtimes(s, 4), 4);
+});
+
+// emby-slider.js shares one finish timer between sliders, so a volume step can leave the flag set.
+test('a stale keyboard-dragging flag stops holding back timeupdate 1.5 s after the last step', async (t) => {
+    const s = await sliderSetup(t);
+    const slider = osdSlider(false);
+    focus(s, slider);
+    step(s, slider);
+    // Held back at 0-1200 ms after the step, flowing from 1500 ms.
+    assert.equal(playtimes(s, 10), 5);
+    // A new real drag holds it back again.
+    assert.equal(playtimes(s, 4, () => step(s, slider)), 0);
+});
+
+test('a keyboard-dragging OSD slider without focus does not hold back timeupdate', async (t) => {
+    const s = await sliderSetup(t);
+    const slider = osdSlider(false);
+    focus(s, null);
+    assert.equal(playtimes(s, 4, () => step(s, slider)), 4);
+});
+
+test('a cached OSD slider that is not focused does not hold back timeupdate', async (t) => {
+    const s = await sliderSetup(t);
+    const cached = osdSlider(false);
+    focus(s, osdSlider(false));
+    assert.equal(playtimes(s, 4, () => step(s, cached)), 4);
+});
+
+test('input from an element that is not the OSD position slider is ignored', async (t) => {
+    const s = await sliderSetup(t);
+    const volume = { keyboardDragging: false, classList: fakeClassList() };
+    volume.classList.add('osdVolumeSlider');
+    focus(s, volume);
+    assert.equal(playtimes(s, 4, () => step(s, volume)), 4);
+});
+
+test('timeupdate fires when no slider exists or the focus lookup throws', async (t) => {
+    const s = await sliderSetup(t);
+    focus(s, null);
+    assert.equal(playtimes(s, 1), 1);
+    step(s, osdSlider(false));
+    Object.defineProperty(s.ctx.document, 'activeElement', { get() { throw new Error('detached'); }, configurable: true });
+    assert.equal(playtimes(s, 1), 1);
+});
+
+test('destroy forgets the last slider step', async (t) => {
+    const s = await sliderSetup(t);
+    const slider = osdSlider(false);
+    focus(s, slider);
+    step(s, slider);
+    await s.player.destroy();
+    await startPlayback(s);
+    s.t.mock.timers.tick(1000);
+    assert.equal(playtimes(s, 1), 1);
+});
+
+// Each press is clamped as the OSD shows it, so the next press starts from the shown position.
+test('a rewind clamped at 0 then a forward press seeks from 0', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, Object.assign({}, PROGRESSIVE, { playerStartPositionTicks: 0, transcodingOffsetTicks: 0 }));
+    s.m.setCurrentTime(3000);
+    s.player.rewind(15000);
+    assert.equal(s.player.currentTime(), 0);
+    s.player.fastForward(15000);
+    assert.equal(s.player.currentTime(), 15000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 150000000);
+});
+
+test('a fastForward clamped at the end then a rewind seeks back from the clamp', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, PROGRESSIVE);
+    const runMs = RUNTIME_TICKS / 10000;
+    // 8 s before the end; the stream starts 30 s in.
+    s.m.setCurrentTime(runMs - 8000 - 30000);
+    s.player.fastForward(15000);
+    assert.equal(s.player.currentTime(), runMs - 5000 - 30000);
+    s.player.rewind(15000);
+    assert.equal(s.player.currentTime(), runMs - 20000 - 30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], RUNTIME_TICKS - 200000000);
+});
+
+test('a burst clamped at 0 on the way seeks from the clamp', async (t) => {
+    const s = await setupRestart(t);
+    await startPlayback(s, Object.assign({}, PROGRESSIVE, { playerStartPositionTicks: 0, transcodingOffsetTicks: 0 }));
+    s.m.setCurrentTime(3000);
+    s.player.rewind(15000);
+    s.player.fastForward(30000);
+    s.t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(s.seeks[0][0], 300000000);
+});
+
+test('a restart keeps the poster of the play it restarts, though the new play names another', async (t) => {
+    const s = await setupRestart(t);
+    await restartFullscreen(s, Object.assign({ backdropUrl: POSTER }, FS_PROGRESSIVE));
+    const p = outcome(s.player.play(Object.assign({ backdropUrl: 'http://host/other.jpg' }, FS_RESTARTED)));
+    await settle();
+    assert.equal(blockerView(s).poster, 'url("' + POSTER + '")');
+    s.player.stop();
+    await p;
+});
+
+// playbackManager clears isChangingStream only after the restart's play() resolves and ignores a
+// stopped before that (playbackmanager.js onPlaybackStopped), keeping the dead player current.
+test('stop during the startup of a restart reports the stop again once playbackManager can take it', async (t) => {
+    const s = await setupRestart(t);
+    const holds = { player: s.player };
+    holdCurrentPlayer(s, holds);
+    await restartOnError(s);
+    const p = outcome(s.player.play(Object.assign({}, RESTARTED)));
+    await settle();
+    const containers = seedTransparentPage(s);
+    s.player.stop();
+    assert.equal(fired(s, 'stopped').length, 1);
+    assert.deepEqual(await p, { ok: true });
+    s.t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 2);
+    s.t.mock.timers.tick(1000);
+    assert.equal(fired(s, 'stopped').length, 2);
+    await s.player.destroy();
+    assertPageOpaque(s, containers);
+});
+
+test('stop during the startup of a restart reports one stop when playbackManager took the first', async (t) => {
+    const s = await setupRestart(t);
+    const holds = { player: s.player };
+    holdCurrentPlayer(s, holds);
+    await restartOnError(s);
+    const p = outcome(s.player.play(Object.assign({}, RESTARTED)));
+    await settle();
+    s.player.stop();
+    holds.player = null;
+    await p;
+    s.t.mock.timers.tick(0);
+    assert.equal(fired(s, 'stopped').length, 1);
+});
+
+test('stop during the startup of a restart reports no second stop once another item is starting', async (t) => {
+    const s = await setupRestart(t);
+    const holds = { player: s.player };
+    holdCurrentPlayer(s, holds);
+    await restartOnError(s);
+    const p = outcome(s.player.play(Object.assign({}, RESTARTED)));
+    await settle();
+    s.player.stop();
+    // onPlaybackChanging cleared the stream info but kept this player current.
+    holds.item = null;
+    await p;
+    s.t.mock.timers.tick(0);
     assert.equal(fired(s, 'stopped').length, 1);
 });

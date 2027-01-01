@@ -378,6 +378,82 @@ test('a native open that throws is followed by a best-effort close and leaves th
     assert.deepEqual(names(s.m), ['open', 'close']);
 });
 
+test('a failed open whose best-effort close also fails leaves the session open for a later close', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    await s.session.open('http://host/a', {});
+    let closeAttempts = 0;
+    s.m.api.close = function () {
+        closeAttempts++;
+        const e = new Error('close failed');
+        e.name = 'UnknownError';
+        throw e;
+    };
+    s.m.api.open = function () {
+        const e = new Error('open refused');
+        e.name = 'UnknownError';
+        throw e;
+    };
+    const b = outcome(s.session.open('http://host/b', {}));
+    await flush();
+    assert.equal(closeAttempts, 1);
+    t.mock.timers.tick(500);
+    assert.deepEqual(await b, { ok: false, name: 'UnknownError' });
+    assert.equal(closeAttempts, 2);
+    assert.equal(await s.session.close(), false);
+    assert.equal(closeAttempts, 3);
+});
+
+test('an open after a failed open waits 500 ms', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    const realOpen = s.m.api.open;
+    let fail = true;
+    s.m.api.open = function () {
+        if (fail) {
+            fail = false;
+            const e = new Error('open refused');
+            e.name = 'UnknownError';
+            throw e;
+        }
+        return realOpen.apply(this, arguments);
+    };
+    assert.deepEqual(await outcome(s.session.open('http://host/a', {})), { ok: false, name: 'UnknownError' });
+    const opens = () => names(s.m).filter((n) => n === 'open').length;
+    s.session.open('http://host/b', {});
+    await flush();
+    assert.equal(opens(), 0);
+    t.mock.timers.tick(499);
+    await flush();
+    assert.equal(opens(), 0);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(opens(), 1);
+});
+
+test('a deferred close that throws rejects and leaves the queue running', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = setup();
+    let closed = null;
+    await s.session.open('http://host/a', {
+        onerror() { closed = outcome(s.session.close()); }
+    });
+    const real = s.session._closeNative;
+    let once = true;
+    s.session._closeNative = function () {
+        if (once) {
+            once = false;
+            throw new Error('boom');
+        }
+        return real.apply(this, arguments);
+    };
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    t.mock.timers.tick(0);
+    assert.equal((await closed).ok, false);
+    assert.deepEqual(await outcome(s.session.close()), { ok: true });
+    assert.deepEqual(names(s.m).slice(-2), ['stop', 'close']);
+});
+
 test('close does not wait for an unfinished prepare', async () => {
     const s = setup();
     await s.session.open('http://host/a', {});

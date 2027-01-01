@@ -10,6 +10,7 @@
   "avplay/session.js",
   "avplay/display.js",
   "avplay/avplay.css",
+  "avplay/loading.css",
   "avplay/tracks.js",
   "avplay/subtitles.js",
   "avplay/subtitles.css",
