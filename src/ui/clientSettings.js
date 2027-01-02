@@ -10,7 +10,8 @@
     var KEY_RIGHT = 39;
     var KEY_DOWN = 40;
     var KEY_BACK = 10009;
-    var CONSUMED = [KEY_ENTER, KEY_ESCAPE, KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_BACK];
+    var KEY_TAB = 9;
+    var CONSUMED = [KEY_ENTER, KEY_ESCAPE, KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_BACK, KEY_TAB];
 
     var LABELS = {
         title: 'Client settings',
@@ -20,7 +21,17 @@
         debug: 'Debug logging',
         reset: 'Reset to defaults',
         resetConfirm: 'Reset all client settings to their defaults?',
-        footer: 'Changes apply immediately and take effect on the next playback.',
+        // Plain words: the Tizen 2.3 system font may lack arrow glyphs. The back arrow is CSS-drawn.
+        hint: 'Left/Right change \u00b7 Up/Down move \u00b7 Back close',
+        back: 'Back',
+        prev: '\u2039',
+        next: '\u203a',
+        descriptions: {
+            engine: 'Used for video on this TV',
+            preset: 'Codecs requested from the server',
+            fallback: 'Switch engine if playback fails',
+            debug: 'For troubleshooting only'
+        },
         on: 'On',
         off: 'Off',
         automatic: 'Automatic',
@@ -41,6 +52,7 @@
     // The Playback preferences page of jellyfin-web release-12.z (user/playback/index.html).
     var PLAYBACK_PAGE_ID = 'languagePreferencesPage';
     var ENTRY_CLASS = 'tizenPlaybackEngine';
+    var FOCUSED = 'tizenClientSettings-focused';
 
     var confirmFn = null;
     var state = null;
@@ -64,38 +76,32 @@
         return window.navigator && window.navigator.userAgent;
     }
 
+    // Requested value label, plus the effective one in parentheses when it differs ('' otherwise).
+    function choiceParts(requested, effective) {
+        return {
+            current: requested === 'automatic' ? LABELS.automatic : valueLabel(requested),
+            effective: effective !== requested ? '(' + valueLabel(effective) + ')' : ''
+        };
+    }
+
     function selectText(requested, effective) {
-        var text = requested === 'automatic' ? LABELS.automatic : valueLabel(requested);
-        if (effective !== requested) {
-            text += ' (' + valueLabel(effective) + ')';
-        }
-        return text;
+        var parts = choiceParts(requested, effective);
+        return parts.effective ? parts.current + ' ' + parts.effective : parts.current;
     }
 
     function rowDefs() {
         return [
             {
                 id: 'engine', label: LABELS.engine, values: engineValues,
-                text: function (s) {
-                    var effective = ns.engine ? ns.engine.selected() : s.engine;
-                    return selectText(s.engine, effective);
-                }
+                pair: function (s) { return [s.engine, ns.engine ? ns.engine.selected() : s.engine]; }
             },
             {
                 id: 'preset', label: LABELS.preset, values: presetValues,
-                text: function (s) {
-                    return selectText(s.preset, ns.settings.resolvePreset(s.preset, userAgent()));
-                }
+                pair: function (s) { return [s.preset, ns.settings.resolvePreset(s.preset, userAgent())]; }
             },
-            {
-                id: 'fallback', label: LABELS.fallback, bool: true,
-                text: function (s) { return s.fallback ? LABELS.on : LABELS.off; }
-            },
-            {
-                id: 'debug', label: LABELS.debug, bool: true,
-                text: function (s) { return s.debug ? LABELS.on : LABELS.off; }
-            },
-            { id: 'reset', label: LABELS.reset, action: true, text: function () { return ''; } }
+            { id: 'fallback', label: LABELS.fallback, bool: true },
+            { id: 'debug', label: LABELS.debug, bool: true },
+            { id: 'reset', label: LABELS.reset, action: true }
         ];
     }
 
@@ -110,19 +116,60 @@
         return node;
     }
 
+    // className string ops: WebKit-safe and no classList needed.
+    function setClass(node, cls, on) {
+        var list = node.className ? node.className.split(' ') : [];
+        var at = list.indexOf(cls);
+        if (on && at < 0) {
+            list.push(cls);
+        } else if (!on && at >= 0) {
+            list.splice(at, 1);
+        }
+        node.className = list.join(' ');
+    }
+
     function refresh() {
         var s = ns.settings.get();
         for (var i = 0; i < state.rows.length; i++) {
-            state.rows[i].valueEl.textContent = state.rows[i].def.text(s);
+            var row = state.rows[i];
+            if (row.def.bool) {
+                setClass(row.switchEl, 'tizenClientSettingsSwitch-on', !!s[row.def.id]);
+            } else if (row.def.pair) {
+                var pair = row.def.pair(s);
+                var parts = choiceParts(pair[0], pair[1]);
+                row.currentEl.textContent = parts.current;
+                row.effectiveEl.textContent = parts.effective;
+                // A class, not :empty: old WebKit may not restyle :empty after a text change.
+                setClass(row.effectiveEl, 'tizenClientSettingsEffective-empty', !parts.effective);
+            }
         }
+    }
+
+    function markRow(index) {
+        setClass(state.rows[state.index].node, FOCUSED, false);
+        state.index = index;
+        setClass(state.rows[index].node, FOCUSED, true);
     }
 
     function focusRow(index) {
         if (index < 0 || index >= state.rows.length) {
             return;
         }
-        state.index = index;
+        markRow(index);
         state.rows[index].node.focus();
+    }
+
+    // A pointer can focus a row directly; keys must then act on that row.
+    function onFocusIn(event) {
+        if (!state) {
+            return;
+        }
+        for (var i = 0; i < state.rows.length; i++) {
+            if (state.rows[i].node === event.target) {
+                markRow(i);
+                return;
+            }
+        }
     }
 
     function persist(name, value) {
@@ -207,6 +254,14 @@
             focusRow(state.index - 1);
         } else if (code === KEY_DOWN) {
             focusRow(state.index + 1);
+        } else if (code === KEY_TAB) {
+            // Tab would leave the card for the page behind the scrim.
+            focusRow(state.index + (event.shiftKey ? -1 : 1));
+        } else if (window.document.activeElement === state.back) {
+            // On the back control Enter closes; Left/Right must not step the row marked behind it.
+            if (code === KEY_ENTER) {
+                close();
+            }
         } else if (code === KEY_LEFT) {
             step(state.rows[state.index], -1);
         } else if (code === KEY_RIGHT) {
@@ -216,30 +271,57 @@
         }
     }
 
+    function buildValue(def, row) {
+        var value = el('div', 'tizenClientSettingsValue');
+        if (def.bool) {
+            row.switchEl = value.appendChild(el('div', 'tizenClientSettingsSwitch'));
+        } else {
+            value.appendChild(el('span', 'tizenClientSettingsChevron', LABELS.prev));
+            row.currentEl = value.appendChild(el('span', 'tizenClientSettingsCurrent'));
+            row.effectiveEl = value.appendChild(el('span', 'tizenClientSettingsEffective'));
+            value.appendChild(el('span', 'tizenClientSettingsChevron', LABELS.next));
+        }
+        return value;
+    }
+
+    // Scrim > card > header (back control, title) / content (setting rows) / footer (hint, Reset).
+    // The Reset button is the last keyboard target after the setting rows.
     function build() {
-        var root = el('div', 'tizenClientSettings dialog');
-        root.appendChild(el('div', 'formDialogHeader', LABELS.title));
-        var content = el('div', 'formDialogContent');
-        root.appendChild(content);
+        var root = el('div', 'tizenClientSettings');
+        var card = root.appendChild(el('div', 'tizenClientSettingsCard'));
+        var header = card.appendChild(el('div', 'tizenClientSettingsHeader'));
+        var back = header.appendChild(el('button', 'tizenClientSettingsBack'));
+        back.setAttribute('type', 'button');
+        back.setAttribute('aria-label', LABELS.back);
+        // Pointer and Enter only: out of the tab order, like it is out of the Up/Down order.
+        back.tabIndex = -1;
+        back.addEventListener('click', function () { close(); });
+        header.appendChild(el('span', 'tizenClientSettingsTitle', LABELS.title));
+        var content = card.appendChild(el('div', 'tizenClientSettingsContent'));
+        var footer = el('div', 'tizenClientSettingsFooter');
+        footer.appendChild(el('span', 'tizenClientSettingsHint', LABELS.hint));
 
         var rows = [];
         var defs = rowDefs();
         for (var i = 0; i < defs.length; i++) {
-            var node = el('div', 'listItem listItem-border tizenClientSettingsRow');
-            node.tabIndex = 0;
-            var body = el('div', 'listItemBody');
-            body.appendChild(el('div', 'listItemBodyText', defs[i].label));
-            var valueEl = el('div', defs[i].action ? 'button-submit' : 'selectContainer');
-            if (defs[i].action) {
-                valueEl.textContent = defs[i].label;
+            var def = defs[i];
+            var row = { def: def };
+            if (def.action) {
+                row.node = footer.appendChild(el('div', 'tizenClientSettingsReset', def.label));
+            } else {
+                row.node = el('div', 'tizenClientSettingsRow tizenClientSettingsRow-' + (def.bool ? 'bool' : 'choice'));
+                var text = row.node.appendChild(el('div', 'tizenClientSettingsText'));
+                text.appendChild(el('div', 'tizenClientSettingsLabel', def.label));
+                text.appendChild(el('div', 'tizenClientSettingsDesc', LABELS.descriptions[def.id]));
+                row.node.appendChild(buildValue(def, row));
+                content.appendChild(row.node);
             }
-            body.appendChild(valueEl);
-            node.appendChild(body);
-            content.appendChild(node);
-            rows.push({ def: defs[i], node: node, valueEl: valueEl });
+            row.node.tabIndex = 0;
+            rows.push(row);
         }
-        root.appendChild(el('div', 'tizenClientSettingsFooter', LABELS.footer));
-        return { root: root, rows: rows };
+        card.appendChild(footer);
+        root.addEventListener('focusin', onFocusIn);
+        return { root: root, rows: rows, back: back };
     }
 
     function open() {
@@ -250,6 +332,7 @@
         state = {
             root: built.root,
             rows: built.rows,
+            back: built.back,
             index: 0,
             previous: window.document.activeElement
         };
@@ -280,7 +363,8 @@
     }
 
     function engineSummary() {
-        return rowDefs()[0].text(ns.settings.get());
+        var pair = rowDefs()[0].pair(ns.settings.get());
+        return selectText(pair[0], pair[1]);
     }
 
     function refreshEntry() {
