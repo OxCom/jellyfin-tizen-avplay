@@ -74,9 +74,10 @@ function documentWithRoot() {
     };
     doc.hidden = false;
     doc.listeners = [];
-    doc.addEventListener = function (type, fn) { doc.listeners.push({ type: type, fn: fn }); };
-    doc.removeEventListener = function (type, fn) {
-        doc.listeners = doc.listeners.filter((l) => !(l.type === type && l.fn === fn));
+    doc.addEventListener = function (type, fn, capture) { doc.listeners.push({ type: type, fn: fn, capture: capture }); };
+    // The DOM removes a listener only for the same type, function and capture flag.
+    doc.removeEventListener = function (type, fn, capture) {
+        doc.listeners = doc.listeners.filter((l) => !(l.type === type && l.fn === fn && !!l.capture === !!capture));
     };
     return doc;
 }
@@ -3020,6 +3021,142 @@ test('stop before the reveal never reveals, also not from the backstop', async (
     assert.deepEqual(s.m.illegal, []);
 });
 
+// jellyfin-web's pages as viewContainer keeps them: the video page is appended, the details
+// page gets .hide later (3 s apart on a UE48JU6050).
+function osdPages(s) {
+    const details = { id: 'itemDetailPage', classList: fakeClassList() };
+    const video = { id: 'videoOsdPage', classList: fakeClassList() };
+    const pages = [details];
+    s.ctx.document.querySelectorAll = function (selector) {
+        return selector === '.mainAnimatedPage' ? pages.slice() : [];
+    };
+    return {
+        addVideo() { pages.push(video); },
+        hideDetails() { details.classList.add('hide'); }
+    };
+}
+
+function pageWaitListeners(s) {
+    return s.ctx.document.listeners.filter((l) => l.type === 'viewshow' && l.capture === true);
+}
+
+test('a confirmed picture keeps the blocker while the details page is still visible', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    assert.equal(s.deps.osdShown, 1);
+    s.m.fire('oncurrentplaytime', 300);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(reveals.n, 0);
+    assert.equal(s.ctx.JellyfinTizen.avplayDisplay.isBlocked(), true);
+    await s.player.stop();
+});
+
+test('the picture shows on the viewshow that finds the video page the only visible page', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    const pages = osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(pageWaitListeners(s).length, 1);
+    pages.addVideo();
+    leavePage(s, 'viewshow');
+    // The details page is still visible next to the video page.
+    assert.equal(revealed(s), false);
+    pages.hideDetails();
+    leavePage(s, 'viewshow');
+    assert.equal(revealed(s), true);
+    assert.equal(s.ctx.JellyfinTizen.avplayDisplay.isBlocked(), false);
+    assert.equal(pageWaitListeners(s).length, 0);
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(reveals.n, 1);
+    await s.player.stop();
+});
+
+test('a poll tick shows the picture once the details page is hidden', async (t) => {
+    const s = await setup(t);
+    const pages = osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    pages.addVideo();
+    pages.hideDetails();
+    assert.equal(revealed(s), false);
+    t.mock.timers.tick(500);
+    await settle();
+    assert.equal(revealed(s), true);
+    assert.equal(pageWaitListeners(s).length, 0);
+    await s.player.stop();
+});
+
+test('the picture shows 6 s after it was confirmed when the details page never hides', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    t.mock.timers.tick(5999);
+    await settle();
+    assert.equal(revealed(s), false);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(revealed(s), true);
+    assert.equal(s.ctx.JellyfinTizen.avplayDisplay.isBlocked(), false);
+    assert.equal(pageWaitListeners(s).length, 0);
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(reveals.n, 1);
+    await s.player.stop();
+});
+
+test('a play without showVideoOsd reveals at once while the details page is visible', async (t) => {
+    const s = await setup(t);
+    osdPages(s);
+    await startPlayback(s);
+    assert.equal(s.deps.osdShown, 0);
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(revealed(s), true);
+    assert.equal(pageWaitListeners(s).length, 0);
+    await s.player.stop();
+});
+
+test('stop while the picture waits for the video page leaves no listener and never reveals', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    const pages = osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(pageWaitListeners(s).length, 1);
+    await s.player.stop();
+    assert.equal(pageWaitListeners(s).length, 0);
+    pages.addVideo();
+    pages.hideDetails();
+    t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(reveals.n, 0);
+    assert.deepEqual(s.m.illegal, []);
+});
+
+test('a new play while the picture waits for the video page drops the old wait', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(pageWaitListeners(s).length, 1);
+    const p = outcome(s.player.play({ url: URL_SECRET, playMethod: 'DirectPlay' }));
+    await settle();
+    assert.equal(pageWaitListeners(s).length, 0);
+    t.mock.timers.tick(6000);
+    await settle();
+    assert.equal(reveals.n, 0);
+    await s.player.stop();
+    await p;
+});
+
 // The player reads wall time through the context's Date at call time.
 function fakeClock(s) {
     const RealDate = Date;
@@ -4903,4 +5040,227 @@ test('stop during the startup of a restart reports no second stop once another i
     await p;
     s.t.mock.timers.tick(0);
     assert.equal(fired(s, 'stopped').length, 1);
+});
+
+// A React home or library page unmounts before viewContainer attaches the video page.
+test('an empty page container is not the video page; the attached video page is', async (t) => {
+    const s = await setup(t);
+    const pages = osdPages(s);
+    pages.hideDetails();
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(revealed(s), false);
+    assert.equal(pageWaitListeners(s).length, 1);
+    pages.addVideo();
+    leavePage(s, 'viewshow');
+    assert.equal(revealed(s), true);
+    await s.player.stop();
+});
+
+test('Back during the video page wait never reveals, also not when the 6 s wait would end', async (t) => {
+    const s = await setup(t);
+    const reveals = countReveals(s);
+    osdPages(s);
+    // playbackManager's stop is still in flight.
+    const stops = [];
+    s.deps.playbackManager.stop = function (player) { stops.push(player); };
+    await startPlayback(s, { fullscreen: true, item: ITEM });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(pageWaitListeners(s).length, 1);
+    pressKey(s, 10009);
+    await settle();
+    assert.deepEqual(stops, [s.player]);
+    assert.equal(pageWaitListeners(s).length, 0);
+    s.t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(reveals.n, 0);
+    releaseKey(s, 10009);
+    await s.player.stop();
+});
+
+test('a failed showVideoOsd shows a confirmed picture without waiting for the video page', async (t) => {
+    const s = await setup(t);
+    osdPages(s);
+    s.deps.appRouter.showVideoOsd = function () { s.deps.osdShown++; return Promise.reject(new Error('router')); };
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    await settle();
+    assert.equal(s.deps.osdShown, 1);
+    assert.equal(revealed(s), true);
+    assert.equal(pageWaitListeners(s).length, 0);
+    await s.player.stop();
+});
+
+test('a failed showVideoOsd ends a page wait already running', async (t) => {
+    const s = await setup(t);
+    osdPages(s);
+    let rejectOsd;
+    s.deps.appRouter.showVideoOsd = function () {
+        return new Promise(function (resolve, reject) { rejectOsd = reject; });
+    };
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(revealed(s), false);
+    rejectOsd(new Error('router'));
+    await settle();
+    assert.equal(revealed(s), true);
+    assert.equal(pageWaitListeners(s).length, 0);
+    await s.player.stop();
+});
+
+test('a hide during the video page wait reveals nothing while hidden; visible shows the picture', async (t) => {
+    const s = await setup(t);
+    const pages = osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    setHidden(s, true);
+    await settle();
+    assert.equal(pageWaitListeners(s).length, 0);
+    pages.addVideo();
+    pages.hideDetails();
+    s.t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), false);
+    setHidden(s, false);
+    await settle();
+    assert.equal(revealed(s), true);
+    await s.player.stop();
+});
+
+test('a hide during the video page wait re-enters the wait on visible while the details page stays', async (t) => {
+    const s = await setup(t);
+    osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    setHidden(s, true);
+    await settle();
+    setHidden(s, false);
+    await settle();
+    assert.equal(revealed(s), false);
+    assert.equal(pageWaitListeners(s).length, 1);
+    s.t.mock.timers.tick(6000);
+    await settle();
+    assert.equal(revealed(s), true);
+    await s.player.stop();
+});
+
+test('a hide before the picture is confirmed re-arms the 10 s picture backstop on visible', async (t) => {
+    const s = await setup(t);
+    await startPlayback(s);
+    setHidden(s, true);
+    await settle();
+    s.t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), false);
+    setHidden(s, false);
+    await settle();
+    s.t.mock.timers.tick(10000);
+    await settle();
+    assert.equal(revealed(s), true);
+    await s.player.stop();
+});
+
+test('a first frame found by polling that enters the page wait arms no 10 s picture backstop', async (t) => {
+    const s = await setup(t);
+    osdPages(s);
+    const [p] = await reachPlaying(s, { fullscreen: true });
+    await pollTo(t, s, 0);
+    await pollTo(t, s, 400);
+    await pollTo(t, s, 900);
+    assert.deepEqual(await p, { ok: true });
+    assert.equal(revealed(s), false);
+    assert.equal(pageWaitListeners(s).length, 1);
+    assert.equal(s.player._revealTimer, null);
+    await s.player.stop();
+});
+
+test('a pause during the video page wait is revealed by a poll tick once the video page shows', async (t) => {
+    const s = await setup(t);
+    const pages = osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.player.pause();
+    await settle();
+    assert.equal(s.player.paused(), true);
+    assert.equal(revealed(s), false);
+    assert.equal(pageWaitListeners(s).length, 1);
+    pages.addVideo();
+    pages.hideDetails();
+    s.t.mock.timers.tick(500);
+    await settle();
+    assert.equal(revealed(s), true);
+    await s.player.stop();
+});
+
+test('a restart during the video page wait ends the wait and its new stream still reveals', async (t) => {
+    const s = await setupRestart(t);
+    const pages = osdPages(s);
+    await startPlayback(s, FS_PROGRESSIVE);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(pageWaitListeners(s).length, 1);
+    s.m.setCurrentTime(5000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    s.t.mock.timers.tick(0);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    assert.equal(pageWaitListeners(s).length, 0);
+    // The old wait's 6 s would have ended here; the restart keeps its blocker.
+    s.t.mock.timers.tick(6000);
+    await settle();
+    assert.equal(isBlocked(s), true);
+    assert.equal(revealed(s), false);
+    pages.addVideo();
+    pages.hideDetails();
+    await startPlayback(s, FS_RESTARTED);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(revealed(s), true);
+    assert.equal(isUnblocked(s), true);
+    await s.player.stop();
+});
+
+test('a restart while hidden during the page wait keeps its blocker up on visible', async (t) => {
+    const s = await setupRestart(t);
+    const pages = osdPages(s);
+    await startPlayback(s, FS_PROGRESSIVE);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(pageWaitListeners(s).length, 1);
+    setHidden(s, true);
+    await settle();
+    s.m.setCurrentTime(5000);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    await settle();
+    s.t.mock.timers.tick(0);
+    await settle();
+    assert.equal(s.seeks.length, 1);
+    pages.addVideo();
+    pages.hideDetails();
+    setHidden(s, false);
+    await settle();
+    assert.equal(isBlocked(s), true);
+    assert.equal(revealed(s), false);
+    await startPlayback(s, FS_RESTARTED);
+    s.m.fire('oncurrentplaytime', s.m.api.getCurrentTime() + 500);
+    assert.equal(revealed(s), true);
+    assert.equal(isUnblocked(s), true);
+    await s.player.stop();
+});
+
+test('a close after error during the page wait ends it, with no picture shown afterwards', async (t) => {
+    const s = await setup(t);
+    osdPages(s);
+    await startPlayback(s, { fullscreen: true });
+    s.m.fire('oncurrentplaytime', 300);
+    assert.equal(pageWaitListeners(s).length, 1);
+    s.m.fire('onerror', 'PLAYER_ERROR_CONNECTION_FAILED');
+    s.t.mock.timers.tick(0);
+    await settle();
+    assert.equal(count(s.m, 'close'), 1);
+    assert.equal(pageWaitListeners(s).length, 0);
+    s.t.mock.timers.tick(10000);
+    await settle();
+    const events = s.ctx.JellyfinTizen.diagnostics.timeline().map((e) => e.event);
+    assert.equal(events.indexOf('picture shown'), -1);
+    assert.equal(revealed(s), false);
+    await s.player.stop();
 });

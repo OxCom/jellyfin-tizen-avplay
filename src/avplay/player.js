@@ -18,6 +18,10 @@
     // A first playtime can come seconds before the picture (a TV reported 0 for 8 s), so the
     // page turns transparent only on rising time or buffering complete, or after this backstop.
     var REVEAL_BACKSTOP_MS = 10000;
+    // showVideoOsd takes about 3 s on a 2015 TV to hide the details page, so a confirmed picture
+    // waits for the video page (id from playback/video/index.html:1), at most this long.
+    var REVEAL_PAGE_WAIT_MS = 6000;
+    var VIDEO_PAGE_ID = 'videoOsdPage';
     // A clock this far ahead is a running picture even if the buffering flag got stuck.
     var BUFFERING_RISE_MS = 1000;
     // A progressive transcode is one HTTP response; a paused reader loses it (nginx send_timeout
@@ -250,6 +254,8 @@
         this._timeGate = null;
         this._pollTimer = null;
         this._revealTimer = null;
+        // A confirmed picture waiting for the video page: generation, reason, timer, listener.
+        this._pageWait = null;
         // Kept across play(): the restart itself plays the item again through changeStream.
         this._lastRestart = null;
         this._restartTimer = null;
@@ -336,6 +342,9 @@
         this._startedByPoll = false;
         this._revealed = false;
         this._revealBase = null;
+        this._endPageWait();
+        this._noVideoPage = false;
+        this._revealOnShow = null;
         this._destroySubtitles();
     };
 
@@ -385,6 +394,7 @@
         this._revealTimer = null;
         window.clearTimeout(this._restartTimer);
         this._restartTimer = null;
+        this._endPageWait();
         this._cancelCoalescedSeek();
     };
 
@@ -623,6 +633,7 @@
                 return;
             }
             self._poll(gen);
+            self._checkVideoPage(gen);
             if (gen === token && self._active) {
                 self._pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS);
             }
@@ -716,6 +727,10 @@
             }
             window.clearTimeout(self._pollTimer);
             self._pollTimer = null;
+            // A closed AVPlay shows no picture, so no pending reveal may mark one.
+            self._endPageWait();
+            window.clearTimeout(self._revealTimer);
+            self._revealTimer = null;
             // A closed AVPlay has nothing to restore or resume when the page shows again.
             self._closedAfterError = true;
             self._suspended = false;
@@ -887,7 +902,8 @@
         if (this._startedByPoll) {
             this._reveal(gen, 'poll');
         }
-        if (!this._revealed) {
+        // A picture already waiting for the video page has the page backstop instead.
+        if (!this._revealed && !this._pageWait) {
             this._revealBase = this._lastTime;
             this._armRevealBackstop(gen);
         }
@@ -896,8 +912,10 @@
             this._trigger('playing');
         }
         if (this._options.fullscreen && this._appRouter) {
+            var self = this;
             Promise.resolve(this._appRouter.showVideoOsd()).then(null, function (e) {
                 ns.log.warn(TAG, 'showVideoOsd failed', { error: e && e.name, generation: gen });
+                self._videoOsdFailed(gen);
             });
         }
         st.resolve();
@@ -939,17 +957,107 @@
         }
     };
 
-    // Once per generation; a torn-down or superseded generation never reveals.
-    AvplayPlayer.prototype._reveal = function (gen, reason) {
+    // Once per generation; a torn-down or superseded generation never reveals. After showVideoOsd
+    // the details page stays up for seconds, so the picture waits until the video page shows.
+    AvplayPlayer.prototype._reveal = function (gen, reason, pageReady) {
         if (this._revealed || gen !== token || gen !== this._token || !this._active) {
             return;
         }
+        if (!pageReady && !this._noVideoPage && this._options.fullscreen && this._appRouter && !videoPageShown()) {
+            this._waitForVideoPage(gen, reason);
+            return;
+        }
+        this._endPageWait();
         this._revealed = true;
         window.clearTimeout(this._revealTimer);
         this._revealTimer = null;
         diag().mark('picture shown', { reason: reason, position: this._lastTime });
         ns.avplayDisplay.reveal();
         ns.avplayDisplay.unblock();
+    };
+
+    // The picture is confirmed, so the 10 s picture backstop gives way to the page backstop.
+    // viewshow can fire before the old page hides, so the poll ticks check again.
+    AvplayPlayer.prototype._waitForVideoPage = function (gen, reason) {
+        if (this._pageWait) {
+            return;
+        }
+        var self = this;
+        var doc = window.document;
+        window.clearTimeout(self._revealTimer);
+        self._revealTimer = null;
+        function onShow() {
+            self._checkVideoPage(gen);
+        }
+        var wait = { gen: gen, reason: reason, timer: 0, onShow: onShow };
+        wait.timer = window.setTimeout(function () {
+            ns.log.info(TAG, 'video page not shown in time', { ms: REVEAL_PAGE_WAIT_MS, generation: gen });
+            self._reveal(gen, reason + ', page wait timed out', true);
+        }, REVEAL_PAGE_WAIT_MS);
+        if (doc && typeof doc.addEventListener === 'function') {
+            doc.addEventListener('viewshow', onShow, true);
+        }
+        self._pageWait = wait;
+        diag().mark('picture waits for video page', { reason: reason, position: self._lastTime });
+    };
+
+    AvplayPlayer.prototype._checkVideoPage = function (gen) {
+        var wait = this._pageWait;
+        if (!wait || wait.gen !== gen || !videoPageShown()) {
+            return;
+        }
+        this._reveal(gen, wait.reason, true);
+    };
+
+    // No video page is coming, so a picture confirmed now or later shows at once.
+    AvplayPlayer.prototype._videoOsdFailed = function (gen) {
+        if (gen !== token || gen !== this._token) {
+            return;
+        }
+        this._noVideoPage = true;
+        var wait = this._pageWait;
+        if (wait && wait.gen === gen) {
+            this._reveal(gen, wait.reason + ', showVideoOsd failed', true);
+        }
+    };
+
+    // A hide drops the page wait and the picture backstop; visible picks the reveal up again.
+    AvplayPlayer.prototype._pauseReveal = function () {
+        var wait = this._pageWait;
+        if (wait) {
+            this._revealOnShow = wait.reason;
+        }
+        this._endPageWait();
+        window.clearTimeout(this._revealTimer);
+        this._revealTimer = null;
+    };
+
+    // A picture confirmed before the hide re-enters the gate with a fresh page wait; otherwise
+    // the picture backstop starts over, as at the first frame.
+    AvplayPlayer.prototype._resumeReveal = function (gen) {
+        var reason = this._revealOnShow;
+        this._revealOnShow = null;
+        if (this._revealed || this._startup || !this._playingFired || !this._active) {
+            return;
+        }
+        if (reason) {
+            this._reveal(gen, reason);
+            return;
+        }
+        this._armRevealBackstop(gen);
+    };
+
+    AvplayPlayer.prototype._endPageWait = function () {
+        var wait = this._pageWait;
+        this._pageWait = null;
+        if (!wait) {
+            return;
+        }
+        window.clearTimeout(wait.timer);
+        var doc = window.document;
+        if (doc && typeof doc.removeEventListener === 'function') {
+            doc.removeEventListener('viewshow', wait.onShow, true);
+        }
     };
 
     // play(), the retry gap and _restartAt all block for the current options, so the poster is the
@@ -977,6 +1085,10 @@
             return;
         }
         // After the first frame, in a restart gap or in a retry gap there is no startup to abandon.
+        // A pending reveal must not turn the page transparent while playbackManager's stop runs.
+        this._endPageWait();
+        window.clearTimeout(this._revealTimer);
+        this._revealTimer = null;
         var inRetryGap = this._retryGap;
         ns.log.info(TAG, 'back while blocked', { generation: this._token, retryGap: inRetryGap });
         diag().mark('back while blocked', { generation: this._token, retryGap: inRetryGap });
@@ -1503,6 +1615,10 @@
         var gen = self._token;
         // Any restart replaces arrow presses not sent yet.
         self._cancelCoalescedSeek();
+        // The new stream confirms its own picture; this one's page wait, also one a hide put
+        // aside, must not unblock it.
+        self._endPageWait();
+        self._revealOnShow = null;
         var toTarget = typeof absMs === 'number';
         if (!toTarget) {
             self._updatePosition();
@@ -2205,6 +2321,7 @@
         var gen = self._token;
         // A seek while suspended would restart a stream nobody sees.
         self._cancelCoalescedSeek();
+        self._pauseReveal();
         if (self._closedAfterError || self._suspended || self._resumeOnShow) {
             return;
         }
@@ -2245,6 +2362,7 @@
         if (self._closedAfterError) {
             return;
         }
+        self._resumeReveal(gen);
         if (self._suspended) {
             self._suspended = false;
             var job = self._suspendJob;
@@ -2437,6 +2555,29 @@
         if (el && el.classList) {
             el.classList.remove(name);
         }
+    }
+
+    // viewContainer gives every page .mainAnimatedPage and hides the old one with .hide. A React
+    // page unmounts before the video page is attached, so an empty container is not enough.
+    // A document that cannot list its pages counts as showing it, as before this check existed.
+    function videoPageShown() {
+        var doc = window.document;
+        if (!doc || typeof doc.querySelectorAll !== 'function') {
+            return true;
+        }
+        var pages = doc.querySelectorAll('.mainAnimatedPage');
+        var shown = false;
+        for (var i = 0; i < pages.length; i++) {
+            var page = pages[i];
+            if (page.classList && page.classList.contains('hide')) {
+                continue;
+            }
+            if (page.id !== VIDEO_PAGE_ID) {
+                return false;
+            }
+            shown = true;
+        }
+        return shown;
     }
 
     // The video page sets backdrop transparency Full and never resets it; HTML5's destroy does

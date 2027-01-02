@@ -38,6 +38,18 @@ first of these:
 A start found by polling has already seen time rise, so it turns transparent at once. The
 timeline marks the moment as `picture shown` with the reason.
 
+A fullscreen play also waits for the video page (`#videoOsdPage`) after the picture is confirmed.
+`showVideoOsd` took about 3 s to hide the details page on a UE48JU6050. Until then the details
+page would sit over the playing video. The player checks on every `viewshow` and every 500 ms
+poll. The picture shows once the video page is visible and no other `.mainAnimatedPage` is.
+An empty page container does not count: a React page unmounts before the video page attaches.
+After 6 s it shows anyway, and the reason ends in `page wait timed out`. A rejected
+`showVideoOsd` ends the wait at once. The timeline marks the wait as
+`picture waits for video page`. Sound may already play during the wait, behind the blocker.
+Back, Stop and Exit end the wait, so the page stays opaque while the stop runs. Hiding the app
+ends it too; on visible a fresh 6 s wait starts. Hidden before the picture was confirmed, the
+10 s picture backstop starts over on visible.
+
 From a fullscreen `play()` until that moment, a full-screen layer covers the page
 (`avplay-blocker`, `src/avplay/display.js`, `block`). It shows the item's backdrop
 (`backdropUrl` from playbackManager), as the HTML5 player does with `video.poster`. Without a
@@ -47,6 +59,9 @@ and "Loading", with the AVPlay buffering percent below 100 once `onbufferingprog
 The class `avplay-loading` on `<html>` hides jellyfin-web's `.docspinner` meanwhile
 (`src/avplay/loading.css`). A restart and the retry gap keep the backdrop already shown, though
 playbackManager picks a random backdrop for each new stream.
+The blocker carries `translateZ(0)`, so it is a composited layer of its own. Old WebKit draws
+composited page layers above a non-composited fixed element, whatever its z-index. The details
+page has such layers: the focused play button's scale and the fade-in animations.
 Extra actions during startup can crash
 the app. So the layer swallows every key, media keys included, and all mouse, pointer, touch
 and wheel events. Back (10009, Escape, Backspace) and Stop (413) stop

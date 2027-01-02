@@ -554,6 +554,19 @@ function label(b) {
     return layers(b).loader.children[1].textContent;
 }
 
+test('the blocker is its own composited layer and its inner layers carry no transform', () => {
+    const b = loadBlocking();
+    b.display.block();
+    const l = layers(b);
+    // Old WebKit draws composited page layers above a non-composited fixed element.
+    assert.equal(l.el.style.webkitTransform, 'translateZ(0)');
+    assert.equal(l.el.style.transform, 'translateZ(0)');
+    [l.poster, l.gradient, l.loader].forEach((c) => {
+        assert.equal(c.style.webkitTransform, undefined, c.className);
+        assert.equal(c.style.transform, undefined, c.className);
+    });
+});
+
 test('the blocker holds a poster, a gradient and a loader, in that order', () => {
     const b = loadBlocking();
     b.display.block();

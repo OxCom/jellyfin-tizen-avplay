@@ -231,7 +231,8 @@
             return;
         }
         var shown = Math.round(Math.max(0, p));
-        // A full buffer still waits for the picture, up to the player's 10 s reveal backstop.
+        // A full buffer still waits for the picture: up to the player's 10 s picture backstop,
+        // then up to 6 s more for the video page on a fullscreen play.
         if (shown >= 100) {
             labelEl.textContent = LOADING_TEXT;
             return;
@@ -263,6 +264,10 @@
         el.style.width = '100%';
         el.style.height = '100%';
         el.style.zIndex = BLOCKER_Z;
+        // Old WebKit draws composited page layers (focus scale, fade-in animations) above a
+        // non-composited fixed element whatever its z-index, so the blocker gets its own layer.
+        el.style.webkitTransform = 'translateZ(0)';
+        el.style.transform = 'translateZ(0)';
         el.style.pointerEvents = 'auto';
         var poster = makeLayer(doc, 'avplay-poster', true);
         poster.style.backgroundColor = '#000';
